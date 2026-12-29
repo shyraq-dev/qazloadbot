@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Optional, Dict, List
 from enum import Enum
 
-from platforms import handle_platform
+from platforms import handle_platform, personal_audio, music_key
 from dotenv import load_dotenv
 
 import aiosqlite
@@ -268,6 +268,7 @@ def build_ydl_opts(outtmpl: str, choice: str, cookies: Optional[str], progress_h
     common = {
         "outtmpl": outtmpl,
         "noplaylist": True,
+        "concurrent_fragment_downloads": 4,
         "quiet": True,
         "no_warnings": True,
         "progress_hooks": [progress_hook] if progress_hook else [],
@@ -400,6 +401,7 @@ async def send_file_telethon(user_id: int, file_path: Path, caption: Optional[st
         logger.info("📤 Telethon upload: %s (%s) -> user %s", file_path.name, human_size(file_size), user_id)
 
         kwargs = {
+            "part_size_kb": 512,
             "entity": user_id,  # INT user_id — ең қарапайым
             "file": str(file_path),
             "caption": caption or f"📥 {file_path.name}\n@QazLoadBot",
@@ -572,7 +574,7 @@ async def send_via_bot_api(chat_id_str: str, status_msg_id: int, file_path: Path
     )
 
     try:
-        fobj = FSInputFile(str(file_path), filename=file_path.name)
+        fobj = FSInputFile(str(file_path), filename=file_path.name, chunk_size=262144)
         ext = file_path.suffix.lower()
         caption_text = f"📥 <b>{html.escape(file_path.name)}</b>\n{human_size(size)} — @QazLoadBot"
 
@@ -621,11 +623,15 @@ async def cmd_start(message: Message):
         "Сәлем! Сілтеме жібер. Threads жазбасынан ашық бейне немесе сурет аламын. Spotify мен Suno үшін атауы мен ашу батырмасын көрсетемін.\n"
         "Бейне сапасы 144p мен 4320p аралығында. Қолжетімді сапа бастапқы бейнеге байланысты.\n"
         "«Үздік» ең жоғары сапаны таңдайды. «Дыбыс» MP3 файлын, «Мұқаба» суретті жүктейді.\n"
+        "Жеке чатта өз аудиоңның сипаттамасына бір Spotify немесе Suno сілтемесін жаз. Кейін сол сілтемені жіберсең, файлды қайта аласың. Байланысты өшіру үшін /unlink және сілтемені жібер.\n"
         f"Бір хабарламаға {MAX_LINKS_PER_MESSAGE} сілтемеге дейін қабылдаймын.\n"
         f"Осы чаттағы файл шегі — {human_size(TELEGRAM_UPLOAD_THRESHOLD)}.\n"
         + (f"Үлкен файлдар жеке чатыңа жіберіледі ({human_size(TELETHON_LIMIT)} дейін)." if telethon_client
            else "Үлкен файлдарды жіберу өшірулі.")
     ))
+
+
+platform_slots = asyncio.Semaphore(4)
 
 
 @router.message()
@@ -640,11 +646,38 @@ async def handle_message(message: Message):
         return
     if len(links) > MAX_LINKS_PER_MESSAGE:
         await safe_send_message(chat, f"Алғашқы {MAX_LINKS_PER_MESSAGE} сілтемені ғана өңдеймін.")
-    for url in links[:MAX_LINKS_PER_MESSAGE]:
-        if await handle_platform(bot, safe_send_message, chat, url):
-            continue
+    private = getattr(message.chat, "type", None) == "private"
+    owner = message.from_user.id
+    if private and (message.text or "").split(" ", 1)[0] == "/unlink":
+        for url in links[:MAX_LINKS_PER_MESSAGE]:
+            await personal_audio(DB_PATH, owner, url, remove=True)
+        await safe_send_message(chat, "Көрсетілген сілтемелердің аудиомен байланысы өшірілді.")
+        return
+    if private and len(links) == 1 and music_key(links[0]):
+        audio = getattr(message, "audio", None)
+        doc = getattr(message, "document", None)
+        if audio or (doc and (doc.mime_type or "").startswith("audio/")):
+            attachment = ("audio", audio.file_id) if audio else ("document", doc.file_id)
+            await personal_audio(DB_PATH, owner, links[0], attachment)
+            await safe_send_message(chat, "Аудио сақталды. Қайта алу үшін осы сілтемені жібер.")
+            return
+
+    async def process_link(url):
+        if private and music_key(url):
+            saved = await personal_audio(DB_PATH, owner, url)
+            if saved:
+                kind, file_id = saved
+                method = bot.send_audio if kind == "audio" else bot.send_document
+                try:
+                    await method(chat_id=chat, **{kind: file_id})
+                    return
+                except TelegramBadRequest:
+                    await safe_send_message(chat, "Сақталған файл ашылмады. Аудионы қайта жібер.")
+                    return
+        async with platform_slots:
+            if await handle_platform(bot, safe_send_message, chat, url):
+                return
         key = uuid.uuid4().hex
-        owner = message.from_user.id
         async with pending_jobs_lock:
             PENDING_JOBS[key] = (chat, owner, url)
         timer = asyncio.get_running_loop().call_later(900, PENDING_JOBS.pop, key, None)
@@ -655,6 +688,9 @@ async def handle_message(message: Message):
         if not prompt:
             timer.cancel()
             PENDING_JOBS.pop(key, None)
+
+
+    await asyncio.gather(*(process_link(url) for url in links[:MAX_LINKS_PER_MESSAGE]))
 
 
 @router.callback_query()
