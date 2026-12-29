@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Optional, Dict, List
 from enum import Enum
 
+from platforms import handle_platform
 from dotenv import load_dotenv
 
 import aiosqlite
@@ -617,7 +618,7 @@ async def send_via_telethon(chat_id_str, status_msg_id, file_path, size, user_id
 @router.message(Command(commands=["start", "help"]))
 async def cmd_start(message: Message):
     await safe_send_message(str(message.chat.id), (
-        "Сәлем! Маған бейненің сілтемесін жібер де, сапасын таңда.\n"
+        "Сәлем! Сілтеме жібер. Threads жазбасынан ашық бейне немесе сурет аламын. Spotify мен Suno үшін атауы мен ашу батырмасын көрсетемін.\n"
         "Бейне сапасы 144p мен 4320p аралығында. Қолжетімді сапа бастапқы бейнеге байланысты.\n"
         "«Үздік» ең жоғары сапаны таңдайды. «Дыбыс» MP3 файлын, «Мұқаба» суретті жүктейді.\n"
         f"Бір хабарламаға {MAX_LINKS_PER_MESSAGE} сілтемеге дейін қабылдаймын.\n"
@@ -640,6 +641,8 @@ async def handle_message(message: Message):
     if len(links) > MAX_LINKS_PER_MESSAGE:
         await safe_send_message(chat, f"Алғашқы {MAX_LINKS_PER_MESSAGE} сілтемені ғана өңдеймін.")
     for url in links[:MAX_LINKS_PER_MESSAGE]:
+        if await handle_platform(bot, safe_send_message, chat, url):
+            continue
         key = uuid.uuid4().hex
         owner = message.from_user.id
         async with pending_jobs_lock:
