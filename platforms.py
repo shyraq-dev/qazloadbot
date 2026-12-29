@@ -1,0 +1,114 @@
+"""Public post media and music metadata only."""
+import codecs
+import html
+import logging
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlsplit
+
+import aiohttp
+from aiogram.exceptions import TelegramAPIError
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+DOMAINS = {
+    "Spotify": ("open.spotify.com", "spotify.link", "spotify.app.link", "spoti.fi", "spotify.com"),
+    "Suno": ("suno.com", "suno.ai", "app.suno.ai"),
+    "Threads": ("threads.net", "threads.com"),
+}
+
+
+def platform(url):
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("https", "http"):
+            return None
+        host = parts.netloc.lower().removeprefix("www.")
+        return next((name for name, hosts in DOMAINS.items() if host in hosts), None)
+    except ValueError:
+        return None
+
+
+class Tags(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.values = {}
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "meta":
+            data = dict(attrs)
+            key = data.get("property") or data.get("name")
+            if key and data.get("content"):
+                self.values.setdefault(key.lower(), data["content"])
+
+
+async def metadata(name, url):
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+        for _ in range(4):
+            if platform(url) != name:
+                break
+            url = "https:" + url[url.index(":") + 1:]
+            if name == "Spotify" and urlsplit(url).hostname == "open.spotify.com":
+                async with session.get("https://open.spotify.com/oembed",
+                                       params={"url": url}, allow_redirects=False) as res:
+                    res.raise_for_status()
+                    obj = await res.json()
+                    return {"og:title": obj.get("title") or ""}
+            async with session.get(url, allow_redirects=False) as res:
+                if res.status in (301, 302, 303, 307, 308):
+                    url = urljoin(url, res.headers.get("Location", ""))
+                    continue
+                res.raise_for_status()
+                if res.content_type != "text/html":
+                    break
+                parser = Tags()
+                decode = codecs.getincrementaldecoder("utf-8")("replace")
+                async for chunk in res.content.iter_chunked(32768):
+                    parser.feed(decode.decode(chunk))
+                    if res.content.total_bytes > 2_000_000:
+                        break
+                return {**parser.values, "_path": urlsplit(url).path}
+    return {}
+
+
+def threads_media(tags):
+    for key in ("og:video:secure_url", "og:video:url", "og:video", "og:image"):
+        url = tags.get(key, "")
+        parsed = urlsplit(url)
+        if parsed.scheme == "https" and parsed.netloc.lower().endswith((".cdninstagram.com", ".fbcdn.net")):
+            return ("photo" if key == "og:image" else "video"), url
+    return None
+
+
+async def handle_platform(bot, send, chat, url):
+    name = platform(url)
+    if not name:
+        return False
+    if len(url) > 2048:
+        await send(chat, "Сілтеме тым ұзын. Қысқа нұсқасын жібер.")
+        return True
+    buttons = InlineKeyboardBuilder()
+    buttons.button(text=f"{name} арқылы ашу", url=url)
+    if name == "Suno":
+        buttons.button(text="Өз кітапханам", url="https://suno.com/me")
+    markup = buttons.adjust(1).as_markup()
+    text = f"<b>{name}</b>"
+    try:
+        tags = await metadata(name, url)
+        title = tags.get("og:title") or tags.get("twitter:title")
+        if title:
+            text += "\n" + html.escape(title[:300])
+        if name == "Threads" and "/post/" in tags.get("_path", urlsplit(url).path):
+            media = threads_media(tags)
+            if media:
+                kind, src = media
+                method = bot.send_video if kind == "video" else bot.send_photo
+                await method(chat_id=chat, caption=text, reply_markup=markup, **{kind: src})
+                return True
+    except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError):
+        logging.info("%s сілтемесін толық өңдеу мүмкін болмады", name)
+    text += "\n" + {
+        "Threads": "Бейне немесе сурет алынбады. Жазбаны батырма арқылы аш.",
+        "Spotify": "Тыңдау үшін Spotify қолданбасында аш.",
+        "Suno": "Өзің жасаған әнді кітапханаңнан жүктей аласың.",
+    }[name]
+    await send(chat, text, reply_markup=markup, disable_web_page_preview=True)
+    return True
