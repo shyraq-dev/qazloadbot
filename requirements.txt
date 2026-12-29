@@ -1,0 +1,5 @@
+aiogram==3.34.0
+aiosqlite==0.22.1
+python-dotenv==1.2.2
+Telethon==1.46.0
+yt-dlp==2026.12.12
