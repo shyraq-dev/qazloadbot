@@ -6,7 +6,7 @@ from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 DOMAINS = {
@@ -51,7 +51,7 @@ async def metadata(name, url):
                                        params={"url": url}, allow_redirects=False) as res:
                     res.raise_for_status()
                     obj = await res.json()
-                    return {"og:title": obj.get("title") or ""}
+                    return {"og:title": obj.get("title") or "", "og:image": obj.get("thumbnail_url") or ""}
             async with session.get(url, allow_redirects=False) as res:
                 if res.status in (301, 302, 303, 307, 308):
                     url = urljoin(url, res.headers.get("Location", ""))
@@ -96,12 +96,33 @@ async def handle_platform(bot, send, chat, url):
         title = tags.get("og:title") or tags.get("twitter:title")
         if title:
             text += "\n" + html.escape(title[:300])
+        if name in ("Spotify", "Suno"):
+            cover = tags.get("og:image") or tags.get("twitter:image") or ""
+            host = urlsplit(cover).netloc.lower()
+            if cover.startswith("https://") and host.endswith((".scdn.co", ".suno.ai", ".suno.com")):
+                await bot.send_photo(chat_id=chat, photo=cover, caption=text, reply_markup=markup)
+                return True
         if name == "Threads" and "/post/" in tags.get("_path", urlsplit(url).path):
             media = threads_media(tags)
             if media:
                 kind, src = media
                 method = bot.send_video if kind == "video" else bot.send_photo
-                await method(chat_id=chat, caption=text, reply_markup=markup, **{kind: src})
+                try:
+                    await method(chat_id=chat, caption=text, reply_markup=markup, **{kind: src})
+                except TelegramBadRequest:
+                    from aiogram.types import BufferedInputFile
+                    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+                        async with session.get(src, allow_redirects=False) as response:
+                            if response.status != 200 or not response.content_type.startswith(
+                                    "video/" if kind == "video" else "image/"):
+                                raise ValueError("Медиа қолжетімсіз")
+                            data = bytearray()
+                            async for block in response.content.iter_chunked(262144):
+                                data.extend(block)
+                                if len(data) > 45 * 1024**2:
+                                    raise ValueError("Файл тым үлкен")
+                    file = BufferedInputFile(bytes(data), "threads.mp4" if kind == "video" else "threads.jpg")
+                    await bot.send_document(chat_id=chat, document=file, caption=text, reply_markup=markup)
                 return True
     except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError):
         logging.info("%s сілтемесін толық өңдеу мүмкін болмады", name)
@@ -112,3 +133,34 @@ async def handle_platform(bot, send, chat, url):
     }[name]
     await send(chat, text, reply_markup=markup, disable_web_page_preview=True)
     return True
+
+
+def music_key(url):
+    name = platform(url)
+    if name not in ("Spotify", "Suno"):
+        return None
+    path = urlsplit(url).path.rstrip("/")
+    if not path:
+        return None
+    return name + ":" + urlsplit(url).hostname + path
+
+
+async def personal_audio(db_path, user, url, attachment=None, remove=False):
+    """Store only Telegram file identifiers, scoped to the private chat owner."""
+    import aiosqlite
+    key = music_key(url)
+    if not key:
+        return None
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute("""CREATE TABLE IF NOT EXISTS personal_audio (
+            owner INTEGER, link TEXT, kind TEXT, file_id TEXT, PRIMARY KEY(owner, link))""")
+        if remove:
+            await db.execute("DELETE FROM personal_audio WHERE owner=? AND link=?", (user, key))
+        elif attachment:
+            await db.execute("INSERT OR REPLACE INTO personal_audio VALUES (?,?,?,?)",
+                             (user, key, *attachment))
+        else:
+            async with db.execute("SELECT kind,file_id FROM personal_audio WHERE owner=? AND link=?",
+                                  (user, key)) as cursor:
+                return await cursor.fetchone()
+        await db.commit()
