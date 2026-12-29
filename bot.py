@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-QazLoad Bot — СОҢҒЫ НҰСҚА (Telethon entity дұрыс өңдеумен)
+QazLoad Bot
 """
 
 import asyncio
@@ -13,7 +13,7 @@ import re
 import uuid
 import time
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, List
 from enum import Enum
 
 from dotenv import load_dotenv
@@ -29,13 +29,9 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import (
     TelegramForbiddenError,
     TelegramBadRequest,
-    TelegramNotFound,
     TelegramRetryAfter,
-    RestartingTelegram,
 )
 from telethon import TelegramClient
-from telethon.tl.types import PeerUser, PeerChat, PeerChannel, DocumentAttributeVideo
-from telethon.errors import UserNotParticipantError
 
 load_dotenv()
 
@@ -57,7 +53,8 @@ DB_PATH = os.getenv("DB_PATH") or "data/qazload.db"
 CONCURRENT_DOWNLOADS = int(os.getenv("CONCURRENT_DOWNLOADS") or 2)
 MAX_LINKS_PER_MESSAGE = int(os.getenv("MAX_LINKS_PER_MESSAGE") or 5)
 
-TELEGRAM_UPLOAD_THRESHOLD = int(os.getenv("TELEGRAM_UPLOAD_THRESHOLD") or 45 * 1024 * 1024)
+TELEGRAM_UPLOAD_THRESHOLD = int(os.getenv("TELEGRAM_UPLOAD_THRESHOLD") or os.getenv("BOTAPI_THRESHOLD") or 45 * 1024 * 1024)
+TELETHON_LIMIT = min(int(os.getenv("TELETHON_THRESHOLD") or 2**31), 2**31)
 
 URL_RE = re.compile(r"https?://[^\s'\"<>)\]]+", re.IGNORECASE)
 
@@ -87,13 +84,15 @@ dp.include_router(router)
 
 download_semaphore = asyncio.Semaphore(CONCURRENT_DOWNLOADS)
 telethon_client: Optional[TelegramClient] = None
-PENDING_JOBS: Dict[str, Dict[str, Any]] = {}
+PENDING_JOBS: Dict[str, tuple[str, int, str]] = {}
 pending_jobs_lock = asyncio.Lock()
 
 # ---------- Config Validation ----------
 def validate_config():
     if not BOT_TOKEN:
         raise ValueError("BOT_TOKEN жоқ")
+    if min(MAX_LINKS_PER_MESSAGE, CONCURRENT_DOWNLOADS) < 1:
+        raise ValueError("Сілтемелер мен қатар жүктеу саны оң болуы керек")
     if TELEGRAM_UPLOAD_THRESHOLD < 1024:
         logger.warning(f"TELEGRAM_UPLOAD_THRESHOLD тым кіші: {TELEGRAM_UPLOAD_THRESHOLD}")
     if TELETHON_API_ID and not TELETHON_API_HASH:
@@ -155,7 +154,7 @@ def find_links(text: str) -> List[str]:
         u = u.rstrip(".,;:!?'\")]}")
         if u and len(u) > 10:
             cleaned.append(u)
-    return cleaned
+    return list(dict.fromkeys(cleaned))
 
 def human_size(num_bytes: int) -> str:
     num = float(num_bytes)
@@ -257,8 +256,9 @@ async def safe_edit_message(chat_id: str, message_id: int, text: str, **kwargs):
 def quality_keyboard(prefix: str):
     builder = InlineKeyboardBuilder()
     for q in QUALITY_OPTIONS:
-        display = q + "p" if q.isdigit() else q
+        display = q + "p" if q.isdigit() else {"audio": "Дыбыс", "auto": "Үздік", "preview": "Мұқаба"}[q]
         builder.button(text=display, callback_data=f"{prefix}|{q}")
+    builder.button(text="Бас тарту", callback_data=f"{prefix}|cancel")
     builder.adjust(3)
     return builder.as_markup()
 
@@ -272,7 +272,7 @@ def build_ydl_opts(outtmpl: str, choice: str, cookies: Optional[str], progress_h
         "progress_hooks": [progress_hook] if progress_hook else [],
         "progress_interval": 0.5,
         "writesubtitles": False,
-        "writethumbnail": True,
+        "writethumbnail": False,
         "merge_output_format": "mp4",
         "rm_cachedir": True,
         "socket_timeout": 30,
@@ -323,7 +323,7 @@ def build_ydl_opts(outtmpl: str, choice: str, cookies: Optional[str], progress_h
 async def run_ydl_in_thread(opts: dict, url: str):
     def _run():
         with YoutubeDL(opts) as ydl:
-            return ydl.extract_info(url, download=(not opts.get("skip_download", False)))
+            return ydl.extract_info(url, download=True)
     return await asyncio.to_thread(_run)
 
 # ---------- Telethon ----------
@@ -336,7 +336,12 @@ async def init_telethon():
     try:
         Path(TELETHON_SESSION).parent.mkdir(parents=True, exist_ok=True)
         telethon_client = TelegramClient(TELETHON_SESSION, TELETHON_API_ID, TELETHON_API_HASH)
-        await telethon_client.start()
+        await telethon_client.connect()
+        if not await telethon_client.is_user_authorized():
+            await telethon_client.disconnect()
+            telethon_client = None
+            logger.warning("Telethon сеансы расталмаған")
+            return
         me = await telethon_client.get_me()
         logger.info("✅ Telethon іске қосылды: @%s", me.username or me.id)
     except Exception as e:
@@ -402,18 +407,6 @@ async def send_file_telethon(user_id: int, file_path: Path, caption: Optional[st
             "supports_streaming": True,
         }
 
-        if file_size > 10 * 1024 * 1024:
-            ext = file_path.suffix.lower()
-            if ext in ('.mp4', '.mkv', '.webm', '.mov', '.avi'):
-                kwargs["attributes"] = [
-                    DocumentAttributeVideo(
-                        duration=0,
-                        w=1920,
-                        h=1080,
-                        supports_streaming=True
-                    )
-                ]
-
         await telethon_client.send_file(**kwargs)
         logger.info("✅ Telethon жіберілді: %s -> user %s", file_path.name, user_id)
 
@@ -475,21 +468,12 @@ async def download_and_send(chat_id: str, status_msg_id: int, url: str, choice: 
             size = file_path.stat().st_size
             logger.info("📦 Таңдалған файл: %s (%s)", file_path.name, human_size(size))
 
-            try:
-                asyncio.create_task(save_download_record(
-                    chat_id_str,
-                    str(user_id) if user_id else "unknown",
-                    url,
-                    file_path.name,
-                    size
-                ))
-            except Exception as e:
-                logger.exception("DB жазу қатесі: %s", e)
-
             if size > TELEGRAM_UPLOAD_THRESHOLD:
-                await send_via_telethon(chat_id_str, status_msg_id, file_path, size, user_id=user_id)
+                sent = await send_via_telethon(chat_id_str, status_msg_id, file_path, size, user_id=user_id)
             else:
-                await send_via_bot_api(chat_id_str, status_msg_id, file_path, size)
+                sent = await send_via_bot_api(chat_id_str, status_msg_id, file_path, size)
+            if sent:
+                await save_download_record(chat_id_str, str(user_id or "unknown"), url, file_path.name, size)
 
         except Exception as e:
             logger.exception("❌ download_and_send жалпы қате: %s", e)
@@ -534,7 +518,7 @@ async def handle_preview(tmpdir: Path, chat_id_str: str, status_msg_id: int, url
             sent = await bot.send_photo(
                 chat_id=chat_id_str,
                 photo=fobj,
-                caption=f"🖼 {thumb.name}\nThumbnail — @QazLoadBot"
+                caption=f"🖼 {html.escape(thumb.name)}\nThumbnail — @QazLoadBot"
             )
             if sent:
                 await safe_edit_message(chat_id_str, status_msg_id, "✅ Thumbnail жіберілді.")
@@ -583,235 +567,132 @@ async def send_via_bot_api(chat_id_str: str, status_msg_id: int, file_path: Path
     await safe_edit_message(
         chat_id_str,
         status_msg_id,
-        f"📤 {file_path.name} ({human_size(size)}) — Telegram арқылы жіберілуде..."
+        f"📤 {html.escape(file_path.name)} ({human_size(size)}) — Telegram арқылы жіберілуде..."
     )
 
     try:
         fobj = FSInputFile(str(file_path), filename=file_path.name)
         ext = file_path.suffix.lower()
-        caption_text = f"📥 <b>{file_path.name}</b>\n{human_size(size)} — @QazLoadBot"
+        caption_text = f"📥 <b>{html.escape(file_path.name)}</b>\n{human_size(size)} — @QazLoadBot"
 
         sent = None
         if ext in ('.mp4', '.mkv', '.webm', '.mov', '.avi', '.flv'):
             sent = await bot.send_video(chat_id=chat_id_str, video=fobj, caption=caption_text, supports_streaming=True)
         elif ext in ('.mp3', '.m4a', '.wav', '.flac', '.ogg', '.aac'):
             sent = await bot.send_audio(chat_id=chat_id_str, audio=fobj, caption=caption_text)
-        elif ext in ('.jpg', '.jpeg', '.png', '.webp', '.gif'):                                           sent = await bot.send_photo(chat_id=chat_id_str, photo=fobj, caption=caption_text)        else:                                              sent = await bot.send_document(chat_id=chat_id_str, document=fobj, caption=caption_text)
-                                                       if sent:
-            logger.info("✅ Bot API: %s жіберілді", file_path.name)
-            await safe_edit_message(                           chat_id_str,
-                status_msg_id,
-                f"✅ <b>Жіберілді:</b> {file_path.name} ({human_size(size)})"
-            )
+        elif ext in ('.jpg', '.jpeg', '.png', '.webp'):
+            sent = await bot.send_photo(chat_id=chat_id_str, photo=fobj, caption=caption_text)
+        else:
+            sent = await bot.send_document(chat_id=chat_id_str, document=fobj, caption=caption_text)
+    except Exception:
+        logger.exception("Файл жіберілмеді")
+        await safe_edit_message(chat_id_str, status_msg_id, "Файл жіберілмеді. Сапасын төмендетіп көр.")
+        return False
+    if sent:
+        await safe_edit_message(chat_id_str, status_msg_id, "✅ Файл жіберілді.")
+    return bool(sent)
 
-    except TelegramForbiddenError:
-        logger.warning("⚠️ User blocked bot during file send: %s", chat_id_str)                    except Exception as e:
-        logger.exception("❌ Bot API жіберу қатесі: %s", e)
-        err = html.escape(str(e))
-        await safe_edit_message(
-            chat_id_str,                                   status_msg_id,
-            f"❌ Telegram жіберу қатесі:\n<code>{err}</code>\n\nФайл тым үлкен болуы мүмкін."
-        )
 
-async def send_via_telethon(chat_id_str: str, status_msg_id: int, file_path: Path, size: int, user_id: Optional[int] = None):
-    """
-    🎯 НЕГІЗГІ ЛОГИКА: Тексеру → Жіберу немесе Нұсқау
-    """
-    if not telethon_client:
-        msg = (
-            f"❗ <b>Файл тым үлкен:</b> {file_path.name} ({human_size(size)})\n\n"
-            "Telethon конфигурациясы жоқ. Әкімшіден сұра немесе кішірек сапа таңда.\n"
-            f"Шек: {human_size(TELEGRAM_UPLOAD_THRESHOLD)}"                                           )
-        logger.warning("⚠️ Telethon жоқ, үлкен файл жіберілмейді: %s", file_path.name)                 await safe_edit_message(chat_id_str, status_msg_id, msg)
-        return
-                                                   MAX_TELEGRAM_FILE_SIZE = 2 * 1024 * 1024 * 1024
-    if size > MAX_TELEGRAM_FILE_SIZE:                  msg = (                                            f"❗ <b>Файл Telegram шегінен асып кетті:</b>\n"
-            f"{file_path.name} ({human_size(size)})\n\n"
-            f"Telegram максимум шегі: {human_size(MAX_TELEGRAM_FILE_SIZE)}\n\n"
-            "Кішірек сапа таңда (720p, 480p, 360p)"
-        )
-        logger.warning("⚠️ Файл тым үлкен (>2GB): %s", file_path.name)
-        await safe_edit_message(chat_id_str, status_msg_id, msg)
-        return
+async def send_via_telethon(chat_id_str, status_msg_id, file_path, size, user_id=None):
+    if size > TELETHON_LIMIT:
+        msg = f"Файл {human_size(TELETHON_LIMIT)} шегінен асады. Төменірек сапаны таңда."
+    elif not telethon_client:
+        msg = f"Файл көлемі {human_size(TELEGRAM_UPLOAD_THRESHOLD)} шегінен асты. Төменірек сапаны таңда."
+    elif not user_id or not await check_telethon_user(user_id):
+        msg = "Жеке чат табылмады. Үлкен файл жіберетін тіркелгіге алдымен хабарлама жаз немесе төменірек сапаны таңда."
+    else:
+        await safe_edit_message(chat_id_str, status_msg_id, "Файл жеке чатыңа жіберіліп жатыр…")
+        try:
+            await send_file_telethon(user_id, file_path)
+        except Exception:
+            logger.exception("Telethon арқылы файл жіберілмеді")
+            msg = "Файлды жеке чатыңа жіберу мүмкін болмады."
+        else:
+            await safe_edit_message(chat_id_str, status_msg_id, "✅ Файл жеке чатыңа жіберілді.")
+            return True
+    await safe_edit_message(chat_id_str, status_msg_id, msg)
+    return False
 
-    if not user_id:
-        msg = (                                            f"❌ <b>Қате:</b> user_id табылмады\n\n"                                                      f"Файл: {file_path.name} ({human_size(size)})\n"                                              "Бұл техникалық қате, қайта көріңіз."
-        )
-        logger.error("❌ user_id жоқ, файл жіберілмейді")
-        await safe_edit_message(chat_id_str, status_msg_id, msg)                                      return
-                                                   # 🔥 КІЛТ: Telethon user-ді тани ма?
-    can_send = await check_telethon_user(user_id)
 
-    if not can_send:                                   # ❌ ТАНЫМАЙДЫ → Нұсқау беру
-        msg = (                                            f"📬 <b>Үлкен файл дайын:</b> {file_path.name} ({human_size(size)})\n\n"
-            f"❗ <b>Файлды алу үшін:</b>\n"                f"1️⃣ @QazLoadBot-қа жеке чатта кіріп\n"
-            f"2️⃣ /start командасын жібер\n"
-            f"3️⃣ Содан кейін файл автоматты түрде жіберіледі\n\n"
-            f"💡 <b>Неліктен?</b>\n"                       f"Үлкен файлдар (>{human_size(TELEGRAM_UPLOAD_THRESHOLD)}) жеке чат арқылы жіберіледі.\n"
-            f"Бірақ сенімен әлі чат ашылмаған  🔒\n\n"
-            f"👉 Қазір @QazLoadBot-қа кіріп /start жіберіңіз!"
-        )                                              logger.warning("⚠️ User %s танылмады — нұсқау жіберілді", user_id)                             await safe_edit_message(chat_id_str, status_msg_id, msg)                                      return
-                                                   # ✅ ТАНЫЛДЫ → Файл жіберу
-    await safe_edit_message(                           chat_id_str,
-        status_msg_id,                                 f"⏫ {file_path.name} ({human_size(size)}) — Telethon арқылы жіберілуде...\n"
-        f"⚠️ Үлкен файл, біраз уақыт алуы мүмкін.\n\n"
-        f"📬 Файл сенің жеке чатыңа жіберіледі (@QazLoadBot)."
-    )
-
-    try:                                               caption = f"📥 {file_path.name}\n{human_size(size)} — @QazLoadBot"
-        await send_file_telethon(user_id=user_id, file_path=file_path, caption=caption)
-
-        logger.info("✅ Telethon: %s жіберілді -> user %s", file_path.name, user_id)
-        await safe_edit_message(                           chat_id_str,
-            status_msg_id,
-            f"✅ <b>Telethon арқылы жіберілді:</b>\n{file_path.name} ({human_size(size)})\n\n"
-            f"📬 Файл @QazLoadBot жеке чатыңа жіберілді."
-        )
-
-    except Exception as e:                             logger.exception("❌ Telethon жіберу қатесі: %s", e)
-        err = html.escape(str(e))                      await safe_edit_message(
-            chat_id_str,
-            status_msg_id,
-            f"❌ Telethon жіберу қатесі:\n<code>{err}</code>\n\n"
-            f"Файл өлшемі: {human_size(size)}\n"                                                          "Кішірек сапа таңда немесе қайта көріңіз."
-        )
-                                               # ---------- Handlers ----------
 @router.message(Command(commands=["start", "help"]))
 async def cmd_start(message: Message):
-    help_text = (
-        "✨ <b>Сәлем, бұл QazLoad Bot!</b>\n\n"        "📎 <b>Қалай қолдану:</b>\n"
-        "1. Маған әлеуметтік желіден сілтемені жібер\n"
-        "2. Сапа таңда (144p-4320p, audio, auto, preview)\n"
-        "3. Файлды күте тұр!\n\n"
-        f"📊 <b>Шектер:</b>\n"
-        f"• Бір хабарламада: {MAX_LINKS_PER_MESSAGE} сілтеме\n"
-        f"• Bot API шегі: {human_size(TELEGRAM_UPLOAD_THRESHOLD)}\n"
-        f"• Telethon: {'✅ Қосулы' if telethon_client else '❌ Өшірулі'}\n"
-        f"• Максимум файл: 2GB (Telegram шегі)\n\n"
-        "💡 <b>Сапа опциялары:</b>\n"                  "• <code>144p-4320p</code>: Видео сапасы\n"
-        "• <code>audio</code>: Тек аудио (MP3)\n"
-        "• <code>auto</code>: Ең жақсы сапа\n"         "• <code>preview</code>: Тек thumbnail\n\n"
-        "🌐 <b>Қолдайтын платформалар:</b>\n"          "YouTube, TikTok, Instagram, Facebook, Twitter/X, Vimeo,\n"
-        "VK, Rutube, Bilibili және 1000+ сайт\n\n"
-        "📬 <b>Үлкен файлдар:</b>\n"
-        f">{human_size(TELEGRAM_UPLOAD_THRESHOLD)} файлдар ТІКЕЛЕЙ сенің жеке чатыңа жіберіледі.\n"
-        f"Бірінші рет пайдаланғанда бұл чатта /start жіберіңіз!\n\n"
-        "🤖 <code>@QazLoadBot</code> — yt-dlp қуатымен"
-    )                                          
-    sent = await safe_send_message(str(message.chat.id), help_text)                               if not sent:                                       logger.warning("⚠️ Could not send start message to %s (probably blocked)", message.chat.id)
-                                               @router.message()
-async def handle_message(message: Message):
-    text = (message.text or "") + " " + (message.caption or "")
-    links = find_links(text)                                                                      if not links:                                      await safe_send_message(                           str(message.chat.id),
-            "❌ Мәтінде сілтеме табылмады.\n\n"            "Мысалы: <code>https://youtube.com/watch?v=...</code>",                                       reply_to_message_id=message.message_id
-        )                                              return                                 
-    if len(links) > MAX_LINKS_PER_MESSAGE:
-        await safe_send_message(
-            str(message.chat.id),
-            f"⚠️ Бір хабарламада тек {MAX_LINKS_PER_MESSAGE} сілтеме өңделеді.\n"
-            f"Алғашқы {MAX_LINKS_PER_MESSAGE} сілтеме қабылданды.",
-            reply_to_message_id=message.message_id
-        )
-        links = links[:MAX_LINKS_PER_MESSAGE]
-                                                   user_id = message.from_user.id if message.from_user else None                                                                                for idx, url in enumerate(links, 1):
-        prompt = await safe_send_message(
-            str(message.chat.id),                          f"🔗 <b>Сілтеме {idx}/{len(links)}:</b>\n"
-            f"<code>{html.escape(url)}</code>\n\n"                                                        "👇 Сапаны таңда:",                            reply_to_message_id=message.message_id                                                    )
-
-        if not prompt:
-            continue                           
-        short_id = uuid.uuid4().hex[:12]               async with pending_jobs_lock:                      PENDING_JOBS[short_id] = {
-                "url": url,
-                "chat_id": str(message.chat.id),
-                "user_id": user_id,                            "timestamp": time.time()                   }
-
-        kb = quality_keyboard(short_id)                await safe_edit_message(
-            str(message.chat.id),                          prompt.message_id,                             f"🔗 <b>Сілтеме {idx}/{len(links)}:</b>\n"
-            f"<code>{html.escape(url)}</code>\n\n"                                                        "👇 Сапаны таңда:",
-            reply_markup=kb
-        )                                                                                             if len(links) > 1 and idx < len(links):            await asyncio.sleep(0.5)           
-@router.callback_query()
-async def process_quality(callback: CallbackQuery):                                               data = callback.data or ""
-    if "|" not in data:                                await callback.answer("❌ Қате callback")
-        return                                                                                    short_id, choice = data.split("|", 1)      
-    async with pending_jobs_lock:
-        job = PENDING_JOBS.pop(short_id, None)
-                                                   if not job:
-        await callback.answer("❌ Жұмыс табылмады немесе жойылған.", show_alert=True)                 return                                                                                    url = job["url"]
-    chat_id = job["chat_id"]                       user_id = job.get("user_id")                                                                  if not user_id and callback.from_user:             user_id = callback.from_user.id                logger.info("👤 User ID callback-тан алынды: %s", user_id)
-
-    logger.info("👤 User ID: %s, Chat ID: %s", user_id, chat_id)
-
-    await callback.answer(f"✅ {choice} таңдалды, жүктеу басталды...")
-
-    status_msg = await safe_send_message(
-        chat_id=chat_id,
-        text=f"⏳ <b>Жүктеу басталды:</b>\n"
-             f"📎 Сілтеме: <code>{html.escape(url[:50])}...</code>\n"
-             f"🎯 Сапа: <b>{choice}</b>"
-    )
-
-    if not status_msg:
-        logger.warning("⚠️ Cannot send status message (user blocked): %s", chat_id)
-        return
-
-    asyncio.create_task(download_and_send(
-        chat_id=chat_id,
-        status_msg_id=status_msg.message_id,
-        url=url,
-        choice=choice,
-        user_id=user_id
+    await safe_send_message(str(message.chat.id), (
+        "Сәлем! Маған бейненің сілтемесін жібер де, сапасын таңда.\n"
+        "Бейне сапасы 144p мен 4320p аралығында. Қолжетімді сапа бастапқы бейнеге байланысты.\n"
+        "«Үздік» ең жоғары сапаны таңдайды. «Дыбыс» MP3 файлын, «Мұқаба» суретті жүктейді.\n"
+        f"Бір хабарламаға {MAX_LINKS_PER_MESSAGE} сілтемеге дейін қабылдаймын.\n"
+        f"Осы чаттағы файл шегі — {human_size(TELEGRAM_UPLOAD_THRESHOLD)}.\n"
+        + (f"Үлкен файлдар жеке чатыңа жіберіледі ({human_size(TELETHON_LIMIT)} дейін)." if telethon_client
+           else "Үлкен файлдарды жіберу өшірулі.")
     ))
 
-# ---------- Error Handler ----------
-@dp.error()
-async def error_handler(event: ErrorEvent):
-    logger.exception("❌ Unhandled error: %s", event.exception)
 
-    if isinstance(event.exception, TelegramForbiddenError):
-        logger.warning("⚠️ Bot was blocked by user")
-        return True
+@router.message()
+async def handle_message(message: Message):
+    if not message.from_user or message.sender_chat:
+        return
+    chat = str(message.chat.id)
+    links = find_links(message.text or message.caption or "")
+    if not links:
+        if message.chat.type == "private":
+            await safe_send_message(chat, "Бейненің сілтемесін жібер.")
+        return
+    if len(links) > MAX_LINKS_PER_MESSAGE:
+        await safe_send_message(chat, f"Алғашқы {MAX_LINKS_PER_MESSAGE} сілтемені ғана өңдеймін.")
+    for url in links[:MAX_LINKS_PER_MESSAGE]:
+        key = uuid.uuid4().hex
+        owner = message.from_user.id
+        async with pending_jobs_lock:
+            PENDING_JOBS[key] = (chat, owner, url)
+        timer = asyncio.get_running_loop().call_later(900, PENDING_JOBS.pop, key, None)
+        prompt = await safe_send_message(
+            chat, f"<code>{html.escape(url[:500])}</code>\nСапаны таңда. Таңдауға 15 минут беріледі.",
+            reply_markup=quality_keyboard(key), disable_web_page_preview=True,
+        )
+        if not prompt:
+            timer.cancel()
+            PENDING_JOBS.pop(key, None)
 
-    if isinstance(event.exception, TelegramRetryAfter):
-        logger.warning("⏳ Rate limit hit: waiting %s seconds", event.exception.retry_after)
-        await asyncio.sleep(event.exception.retry_after)
-        return True
-                                                   if isinstance(event.exception, RestartingTelegram):
-        logger.warning("⚠️ Telegram is restarting")
-        await asyncio.sleep(5)                         return True
 
-    return True
+@router.callback_query()
+async def process_quality(callback: CallbackQuery):
+    key, _, choice = (callback.data or "").partition("|")
+    message = callback.message
+    error = None
+    async with pending_jobs_lock:
+        job = PENDING_JOBS.get(key)
+        if not job or not message:
+            error = "Таңдау мерзімі аяқталды немесе сұрау өңделді."
+        elif job[:2] != (str(message.chat.id), callback.from_user.id):
+            error = "Сапаны сілтемені жіберген адам ғана таңдай алады."
+        elif choice not in QUALITY_OPTIONS + ["cancel"]:
+            error = "Мұндай сапа жоқ."
+        else:
+            chat, owner, url = PENDING_JOBS.pop(key)
+    if error:
+        await callback.answer(error, show_alert=True)
+        return
+    try:
+        await callback.answer()
+    except TelegramBadRequest:
+        logger.debug("Батырмаға жауап беру мерзімі аяқталды")
+    if choice == "cancel":
+        await safe_edit_message(chat, message.message_id, "Сұрау тоқтатылды.", reply_markup=None)
+        return
+    await safe_edit_message(chat, message.message_id, "Сұрау кезекке қосылды…", reply_markup=None)
+    await download_and_send(chat, message.message_id, url, choice, user_id=owner)
 
-# ---------- Startup / Shutdown ----------
-async def startup():
-    logger.info("🚀 QazLoad Bot қосылуда...")
-    validate_config()
-    await init_db()
-    await init_telethon()
-    logger.info("✅ QazLoad Bot дайын!")
-
-async def shutdown():
-    logger.info("🛑 QazLoad Bot тоқтатылуда...")
-    await close_telethon()
-    try:                                               await bot.session.close()
-    except Exception as e:
-        logger.exception("Bot session жабу қатесі: %s", e)
-    logger.info("👋 QazLoad Bot тоқтатылды.")
 
 async def main():
-    await startup()
+    validate_config()
     try:
-        await dp.start_polling(bot)
-    except KeyboardInterrupt:
-        logger.info("⚠️ KeyboardInterrupt алынды")
-    except Exception as e:                             logger.exception("❌ Polling қатесі: %s", e)
+        await init_db()
+        await init_telethon()
+        await dp.start_polling(bot, close_bot_session=False)
     finally:
-        await shutdown()
+        await close_telethon()
+        await bot.session.close()
+
 
 if __name__ == "__main__":
-    logging.getLogger("yt_dlp").setLevel(logging.WARNING)
-    logging.getLogger("telethon").setLevel(logging.WARNING)
-
-    try:                                               asyncio.run(main())
-    except KeyboardInterrupt:
-        logger.info("👋 Бот тоқтатылды (Ctrl+C)")
+    asyncio.run(main())
