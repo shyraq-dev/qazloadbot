@@ -4,6 +4,7 @@ QazLoad Bot
 """
 
 import asyncio
+from sources import drive_link, drive_file, pin_link, pin_image, btch
 from fast_upload import upload
 from platforms import post_candidate, send_post_image
 from collections import OrderedDict
@@ -479,6 +480,14 @@ async def send_file_telethon(user_id: int, file_path: Path, caption: Optional[st
 _recent_files = OrderedDict()
 
 
+async def download_and_send_pin(chat, msg, src, choice):
+    if choice == "audio":
+        await safe_edit_message(chat, msg, "Бұл Pinterest бейнесінің дыбысын бөлек алу мүмкін болмады.")
+        return
+    await bot.send_video(chat_id=chat, video=src, request_timeout=UPLOAD_TIMEOUT)
+    await safe_edit_message(chat, msg, "✅ Pinterest бейнесі қолжетімді сапада жіберілді.")
+
+
 async def download_and_send(chat_id: str, status_msg_id: int, url: str, choice: str, user_id: Optional[int] = None, cookies: Optional[str] = None):
     chat_id_str = str(chat_id)
     loop = asyncio.get_running_loop()
@@ -523,6 +532,18 @@ async def download_and_send(chat_id: str, status_msg_id: int, url: str, choice: 
                 logger.info("🔽 Жүктеу басталды: %s (сапа: %s, user: %s)", url, choice, user_id)
                 info = await run_ydl_in_thread(ydl_opts, url)
             except DownloadError as e:
+                if pin_link(url):
+                    media = await btch(url)
+                    if media:
+                        kind, src = media
+                        if kind == "image" or choice == "preview":
+                            if kind == "image":
+                                await bot.send_photo(chat_id=chat_id_str, photo=src)
+                                await safe_edit_message(chat_id_str, status_msg_id, "✅ Сурет жіберілді.")
+                                return
+                        else:
+                            await download_and_send_pin(chat_id_str, status_msg_id, src, choice)
+                            return
                 err = html.escape(str(e))
                 logger.error("❌ YT-DLP DownloadError: %s - %s", url, e)
                 await safe_edit_message(
@@ -731,7 +752,7 @@ async def send_via_telethon(chat_id_str, status_msg_id, file_path, size, user_id
 @router.message(Command(commands=["start", "help"]))
 async def cmd_start(message: Message):
     await safe_send_message(str(message.chat.id), (
-        "Сәлем! YouTube, Instagram, TikTok, VK, Spotify, Suno және Threads сілтемелерін қабылдаймын. Суретті жазбаларды автоматты түрде жіберемін. Threads жазбасынан ашық бейне немесе сурет аламын. Spotify мен Suno үшін атауы мен ашу батырмасын көрсетемін.\n"
+        "Сәлем! YouTube, Instagram, TikTok, VK, Spotify, Suno, Pinterest, Google Drive және Threads сілтемелерін қабылдаймын. Суретті жазбаларды автоматты түрде жіберемін. Threads жазбасынан ашық бейне немесе сурет аламын. Spotify мен Suno үшін атауы мен ашу батырмасын көрсетемін.\n"
         "Бейне сапасы 144p мен 4320p аралығында. Қолжетімді сапа бастапқы бейнеге байланысты.\n"
         "«Үздік» ең жоғары сапаны таңдайды. «Дыбыс» MP3 файлын, «Мұқаба» суретті жүктейді.\n"
         "Жеке чатта өз аудио, бейне немесе сурет файлыңның сипаттамасына бір Spotify немесе Suno сілтемесін жаз. Кейін сол сілтемені жіберсең, файлды қайта аласың. Байланысты өшіру үшін /unlink және сілтемені жібер.\n"
@@ -784,6 +805,43 @@ async def handle_message(message: Message):
             return
 
     async def process_link(url):
+        try:
+            drive = drive_link(url)
+            pin = pin_link(url)
+        except ValueError as exc:
+            await safe_send_message(chat, html.escape(str(exc)))
+            return
+        if drive:
+            status = await safe_send_message(chat, "Google Drive файлы жүктеліп жатыр…")
+            if not status:
+                return
+            async with download_semaphore:
+                with tempfile.TemporaryDirectory(prefix="qazdrive_") as folder:
+                    try:
+                        limit = TELETHON_LIMIT if telethon_client else TELEGRAM_UPLOAD_THRESHOLD
+                        path = await drive_file(drive, Path(folder), limit)
+                    except ValueError as exc:
+                        await safe_edit_message(chat, status.message_id, html.escape(str(exc)))
+                        return
+                    except Exception:
+                        await safe_edit_message(chat, status.message_id, "Google Drive файлын жүктеу үзілді.")
+                        return
+                    size = path.stat().st_size
+                    if size > TELEGRAM_UPLOAD_THRESHOLD:
+                        await send_via_telethon(chat, status.message_id, path, size, owner)
+                    else:
+                        await send_via_bot_api(chat, status.message_id, path, size)
+            return
+        if pin:
+            async with platform_slots:
+                media = await pin_image(pin)
+                if media:
+                    try:
+                        await bot.send_photo(chat_id=chat, photo=media[1])
+                        return
+                    except TelegramBadRequest:
+                        pass
+            url = pin
         if private and music_key(url):
             saved = await personal_audio(DB_PATH, owner, url)
             if saved:
