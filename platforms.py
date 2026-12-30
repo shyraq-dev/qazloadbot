@@ -1,7 +1,8 @@
 """Public post media and music metadata only."""
 import asyncio
 import codecs
-from threads_post import btch_media, combine, score, allowed
+import re
+from threads_post import btch_media, combine, score, allowed, canonical
 from pathlib import Path
 import tempfile
 from yarl import URL
@@ -53,7 +54,7 @@ class Tags(HTMLParser):
 
 
 async def metadata(name, url):
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12), trust_env=name == "Threads") as session:
         for _ in range(4):
             if (platform(url) or photo_source(url)) != name:
                 break
@@ -116,6 +117,8 @@ async def handle_platform(bot, send, chat, url, actions=None, transfer=None):
     text = f"<b>{name}</b>"
     try:
         if name == "Threads":
+            if re.fullmatch(r"/share/[A-Za-z0-9_-]+/?", urlsplit(url).path):
+                url = await resolve_share(url) or url
             page, extra = await asyncio.gather(threads_page(url), btch_media(url), return_exceptions=True)
             if isinstance(page, BaseException):
                 logging.warning("Threads page failed: %s", type(page).__name__)
@@ -123,6 +126,11 @@ async def handle_platform(bot, send, chat, url, actions=None, transfer=None):
             if isinstance(extra, BaseException):
                 logging.warning("Threads provider failed: %s", type(extra).__name__)
                 extra = None
+            if extra is None and not canonical(url) and page.get("_path"):
+                try:
+                    extra = await btch_media("https://www.threads.com" + page["_path"])
+                except Exception as exc:
+                    logging.warning("Threads provider retry: %s", type(exc).__name__)
             tags = combine(page, extra)
         else:
             tags = await metadata(name, url)
@@ -306,7 +314,7 @@ async def deliver_thread(bot, chat, kind, src, markup, transfer=None):
             except TelegramBadRequest:
                 await bot.send_document(**kwargs, document=file)
         return
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as session:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90), trust_env=True) as session:
         async with session.get(src, allow_redirects=False) as response:
             if response.status != 200 or not response.content_type.startswith(
                     "video/" if kind == "video" else "image/"):
@@ -325,7 +333,7 @@ async def deliver_thread(bot, chat, kind, src, markup, transfer=None):
 
 async def fetch_video(src, path, limit):
     timeout = aiohttp.ClientTimeout(total=600, sock_read=45)
-    async with aiohttp.ClientSession(timeout=timeout, headers={"Referer": "https://www.threads.com/"}) as session:
+    async with aiohttp.ClientSession(timeout=timeout, trust_env=True, headers={"Referer": "https://www.threads.com/"}) as session:
         for _ in range(5):
             if not allowed(src):
                 break
@@ -375,3 +383,21 @@ async def threads_page(url):
     if poster and len(items) == 1 and items[0][0] == "video" and not items[0][2]:
         items = [("video", items[0][1], poster)]
     return {**found, "_text": body, "_media": items}
+
+async def resolve_share(url):
+    # A share token is not a post code. Only follow redirects within Threads.
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8), trust_env=True) as session:
+            for _ in range(4):
+                if platform(url) != "Threads" or urlsplit(url).scheme != "https":
+                    break
+                async with session.get(url, allow_redirects=False) as res:
+                    if res.status not in (301, 302, 303, 307, 308):
+                        break
+                    url = urljoin(url, res.headers.get("Location", ""))
+                    clean = canonical(url)
+                    if clean:
+                        return clean
+    except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+        logging.warning("Threads share: %s", type(exc).__name__)
+    return None
