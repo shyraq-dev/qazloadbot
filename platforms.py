@@ -1,7 +1,11 @@
 """Public post media and music metadata only."""
 import asyncio
 import codecs
-from threads_post import btch_media, combine
+from threads_post import btch_media, combine, score, allowed
+from pathlib import Path
+import tempfile
+from yarl import URL
+from aiogram.types import FSInputFile
 from threads_post import PostParser, content, code
 from aiogram.types import BufferedInputFile
 from spotify_info import track_info
@@ -97,7 +101,7 @@ def threads_media(tags):
     return None
 
 
-async def handle_platform(bot, send, chat, url, actions=None):
+async def handle_platform(bot, send, chat, url, actions=None, transfer=None):
     name = platform(url)
     if not name:
         return False
@@ -130,11 +134,9 @@ async def handle_platform(bot, send, chat, url, actions=None):
             if body:
                 for start in range(0, len(body), 2000):
                     await send(chat, html.escape(body[start:start+2000]), disable_web_page_preview=True)
-                try:
-                    await bot.send_document(chat_id=chat, document=BufferedInputFile(
-                        body.encode("utf-8"), "threads.txt"), reply_markup=markup)
-                except TelegramAPIError:
-                    logging.warning("Threads мәтін файлы жіберілмеді")
+            logging.info("Threads: text=%d video=%d photo=%d btch=%s", len(body),
+                         sum(i[0] == "video" for i in items), sum(i[0] == "photo" for i in items),
+                         extra[0] if extra else "none")
             failed = 0
             for kind, src, cover in items:
                 controls = InlineKeyboardBuilder()
@@ -145,14 +147,14 @@ async def handle_platform(bot, send, chat, url, actions=None):
                     if cover:
                         controls.button(text="Мұқаба", callback_data=f"{key}|cover")
                 try:
-                    await deliver_thread(bot, chat, kind, src, controls.adjust(1, 2).as_markup())
+                    await deliver_thread(bot, chat, kind, src, controls.adjust(1, 2).as_markup(), transfer)
                 except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError) as exc:
                     logging.warning("Threads %s: %s", kind, type(exc).__name__)
                     backup = tags.get("_fallback")
                     if backup and backup[0][0] == kind and backup[0][1] != src and isinstance(
-                            exc, (TelegramBadRequest, ValueError, aiohttp.ClientResponseError)):
+                            exc, (TelegramBadRequest, ValueError, aiohttp.ClientError, TimeoutError)):
                         try:
-                            await deliver_thread(bot, chat, kind, backup[0][1], markup)
+                            await deliver_thread(bot, chat, kind, backup[0][1], controls.adjust(1, 2).as_markup(), transfer)
                             continue
                         except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError):
                             pass
@@ -267,14 +269,29 @@ async def send_post_image(client, chat, url):
         sent = True
     return sent
 
-async def deliver_thread(bot, chat, kind, src, markup):
+async def deliver_thread(bot, chat, kind, src, markup, transfer=None):
     method = bot.send_video if kind == "video" else bot.send_photo
-    kwargs = dict(chat_id=chat, reply_markup=markup, request_timeout=180)
+    kwargs = dict(chat_id=chat, reply_markup=markup, request_timeout=600)
     try:
         await method(**kwargs, **{kind: src})
         return
     except TelegramBadRequest:
         pass
+    if kind == "video":
+        limit = transfer[0] if transfer else 45 * 1024**2
+        with tempfile.TemporaryDirectory(prefix="threads_") as folder:
+            path = Path(folder) / "threads.mp4"
+            await fetch_video(src, path, limit)
+            size = path.stat().st_size
+            if transfer and size > transfer[1]:
+                await transfer[2](path, size)
+                return
+            file = FSInputFile(path, chunk_size=262144)
+            try:
+                await bot.send_video(**kwargs, video=file, supports_streaming=True)
+            except TelegramBadRequest:
+                await bot.send_document(**kwargs, document=file)
+        return
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as session:
         async with session.get(src, allow_redirects=False) as response:
             if response.status != 200 or not response.content_type.startswith(
@@ -292,16 +309,49 @@ async def deliver_thread(bot, chat, kind, src, markup):
         await bot.send_document(**kwargs, document=file)
 
 
+async def fetch_video(src, path, limit):
+    timeout = aiohttp.ClientTimeout(total=600, sock_read=45)
+    async with aiohttp.ClientSession(timeout=timeout, headers={"Referer": "https://www.threads.com/"}) as session:
+        for _ in range(5):
+            if not allowed(src):
+                break
+            async with session.get(URL(src, encoded=True), allow_redirects=False) as response:
+                if response.status in (301, 302, 303, 307, 308):
+                    src = urljoin(src, response.headers.get("Location", ""))
+                    continue
+                response.raise_for_status()
+                if response.status != 200 or (response.content_length or 0) > limit:
+                    raise ValueError("Threads file size or status")
+                with path.open("wb") as out:
+                    async for chunk in response.content.iter_chunked(262144):
+                        if out.tell() + len(chunk) > limit:
+                            raise ValueError("Threads file limit")
+                        out.write(chunk)
+                with path.open("rb") as file:
+                    header = file.read(64)
+                if b"ftyp" not in header or len(header) < 12:
+                    raise ValueError("Threads invalid MP4")
+                return
+    raise ValueError("Threads redirect")
+
+
 async def threads_page(url):
     parts = urlsplit(url)
     other = "www.threads.com" if parts.hostname.endswith(".net") else "www.threads.net"
-    tags = {}
+    body, items = "", []
     for candidate in (url, "https://" + other + parts.path):
         try:
             page = await metadata("Threads", candidate)
-        except (aiohttp.ClientError, TimeoutError, ValueError):
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+            logging.info("Threads page: %s", type(exc).__name__)
             continue
-        if code(page.get("_path", parts.path)) and any(content(page)):
-            tags = page
+        path = page.get("_path", parts.path)
+        if not code(path) or ("/post/" in parts.path and code(path) != code(parts.path)):
+            continue
+        text, media = content(page)
+        body = body or text
+        if score(media) > score(items):
+            items = media
+        if score(items)[0] or len(items) > 1:
             break
-    return tags
+    return {"_text": body, "_media": items}
