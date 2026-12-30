@@ -799,9 +799,12 @@ async def handle_message(message: Message):
             attachment = ("photo", photos[-1].file_id)
         elif doc and (doc.mime_type or "").startswith(("audio/", "video/", "image/")):
             attachment = ("document", doc.file_id)
+        words = (message.text or "").partition("\n")[2].strip()
+        if words and message.text.splitlines()[0].strip() == links[0]:
+            attachment = ("lyrics", words)
         if attachment:
             await personal_audio(DB_PATH, owner, links[0], attachment)
-            await safe_send_message(chat, "Файл сақталды. Қайта алу үшін осы сілтемені жібер.")
+            await safe_send_message(chat, "Сақталды. Қайта алу үшін осы сілтемені жібер.")
             return
 
     async def process_link(url):
@@ -843,16 +846,18 @@ async def handle_message(message: Message):
                         pass
             url = pin
         if private and music_key(url):
-            saved = await personal_audio(DB_PATH, owner, url)
-            if saved:
-                kind, file_id = saved
+            saved = await personal_audio(DB_PATH, owner, url, many=True)
+            for kind, file_id in saved:
+                if kind == "lyrics":
+                    await safe_send_message(chat, html.escape(file_id))
+                    continue
                 method = getattr(bot, "send_" + kind)
                 try:
                     await method(chat_id=chat, **{kind: file_id})
-                    return
                 except TelegramBadRequest:
                     await safe_send_message(chat, "Сақталған файл ашылмады. Файлды қайта жібер.")
-                    return
+            if saved:
+                return
         async with platform_slots:
             if post_candidate(url):
                 try:
@@ -878,7 +883,7 @@ async def handle_message(message: Message):
 
             transfer = (TELETHON_LIMIT if telethon_client else TELEGRAM_UPLOAD_THRESHOLD,
                         TELEGRAM_UPLOAD_THRESHOLD, send_large)
-            if await handle_platform(bot, safe_send_message, chat, url, actions, transfer):
+            if await handle_platform(bot, safe_send_message, chat, url, actions, transfer, (DB_PATH, owner) if private else None):
                 return
         key = uuid.uuid4().hex
         async with pending_jobs_lock:
