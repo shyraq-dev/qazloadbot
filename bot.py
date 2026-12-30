@@ -870,7 +870,14 @@ async def handle_message(message: Message):
                 asyncio.get_running_loop().call_later(900, PENDING_JOBS.pop, token, None)
                 return token
 
-            if await handle_platform(bot, safe_send_message, chat, url, actions):
+            async def send_large(path, size):
+                status = await safe_send_message(chat, "Threads бейнесі жіберіліп жатыр…")
+                if status:
+                    await send_via_telethon(chat, status.message_id, path, size, owner)
+
+            transfer = (TELETHON_LIMIT if telethon_client else TELEGRAM_UPLOAD_THRESHOLD,
+                        TELEGRAM_UPLOAD_THRESHOLD, send_large)
+            if await handle_platform(bot, safe_send_message, chat, url, actions, transfer):
                 return
         key = uuid.uuid4().hex
         async with pending_jobs_lock:
