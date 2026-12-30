@@ -87,3 +87,59 @@ def content(tags):
     if video:
         return text, [("video", video, images[0] if images else None)]
     return text, [("photo", i, None) for i in dict.fromkeys(images)]
+
+
+def canonical(url):
+    p = urlsplit(url)
+    host = p.netloc.lower().removeprefix("www.")
+    if host in ("threads.com", "threads.net") and re.fullmatch(
+            r"/(?:@[\w.]+/post|t|post)/[\w-]+/?", p.path, re.ASCII):
+        return "https://www." + host + p.path.rstrip("/")
+
+
+async def btch_media(url):
+    import asyncio
+    import logging
+    import os
+    from pathlib import Path
+
+    link = canonical(url)
+    if not link or os.getenv("BTCH_THREADS") != "1":
+        return None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "node", str(Path(__file__).with_name("threads.cjs")), link,
+            env={k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ},
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), 12)
+            if proc.returncode:
+                logging.warning("btch Threads: exit %s", proc.returncode)
+                return None
+            item = json.loads(out.splitlines()[-1])
+            if not isinstance(item, dict):
+                return None
+            image = item.get("image") if allowed(item.get("image")) else None
+            if allowed(item.get("video")):
+                return ("video", item["video"], image)
+            if image and item.get("type") == "image":
+                return ("photo", image, None)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+    except (OSError, TimeoutError, ValueError, IndexError) as exc:
+        logging.warning("btch Threads: %s", type(exc).__name__)
+    return None
+
+
+def combine(page, extra):
+    if not extra:
+        return page
+    body, media = content(page)
+    if len(media) > 1 or (media and media[0][0] == "video" and extra[0] == "photo"):
+        return page
+    if extra[0] == "video" and not extra[2] and media:
+        cover = media[0][1] if media[0][0] == "photo" else media[0][2]
+        extra = ("video", extra[1], cover)
+    return {**page, "_text": body, "_media": [extra], "_fallback": media}
