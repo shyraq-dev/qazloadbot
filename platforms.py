@@ -11,6 +11,7 @@ from threads_post import EmbedAlbum
 from threads_post import PostParser, content, code
 from aiogram.types import BufferedInputFile
 from spotify_info import track_info
+from spotify_media import embed
 import html
 import logging
 from html.parser import HTMLParser
@@ -55,13 +56,16 @@ class Tags(HTMLParser):
 
 
 async def metadata(name, url):
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12), trust_env=name in ("Threads", "Spotify")) as session:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12), trust_env=name in ("Threads", "Spotify", "Suno")) as session:
         for _ in range(4):
             if (platform(url) or photo_source(url)) != name:
                 break
             url = "https:" + url[url.index(":") + 1:]
             if name == "Spotify" and urlsplit(url).hostname == "open.spotify.com":
                 info = await track_info(url)
+                if info:
+                    return info
+                info = await embed(session, url)
                 if info:
                     return info
                 async with session.get("https://open.spotify.com/oembed",
@@ -112,7 +116,7 @@ def threads_media(tags):
     return None
 
 
-async def handle_platform(bot, send, chat, url, actions=None, transfer=None):
+async def handle_platform(bot, send, chat, url, actions=None, transfer=None, library=None):
     name = platform(url)
     if not name:
         return False
@@ -150,8 +154,22 @@ async def handle_platform(bot, send, chat, url, actions=None, transfer=None):
         if name in ("Spotify", "Suno"):
             cover = tags.get("og:image") or tags.get("twitter:image") or ""
             host = urlsplit(cover).netloc.lower()
-            if cover.startswith("https://") and host.endswith((".scdn.co", ".suno.ai", ".suno.com")):
-                await bot.send_photo(chat_id=chat, photo=cover, caption=text, reply_markup=markup)
+            tracks = tags.get("_tracks") or []
+            if tracks:
+                text += f"\nКөрсетілген шығарма саны — {len(tracks)}"
+            posted = False
+            if cover.startswith("https://") and host.endswith((".scdn.co", ".spotifycdn.com", ".suno.ai", ".suno.com")):
+                try:
+                    await bot.send_photo(chat_id=chat, photo=cover, caption=text, reply_markup=markup)
+                    posted = True
+                except TelegramBadRequest:
+                    logging.info("Мұқаба қабылданбады")
+            if tracks:
+                if not posted:
+                    await send(chat, text, reply_markup=markup)
+                await send_collection(bot, send, chat, tracks, library)
+                return True
+            if posted:
                 return True
         if name == "Threads" and code(tags.get("_path", urlsplit(url).path)):
             body, items = content(tags)
@@ -452,3 +470,35 @@ async def send_photo_album(bot, chat, items):
             failed += len(batch)
         del pending[:count]
     return pending, failed
+
+async def send_collection(bot, send, chat, tracks, library):
+    lines = []
+    saved = {}
+    if library:
+        import aiosqlite
+        path, owner = library
+        # personal_audio already initialized the tables in the private handler.
+        async with aiosqlite.connect(path) as db:
+            for offset in range(0, len(tracks), 200):
+                keys = ["Spotify:open.spotify.com/track/" + t[0] for t in tracks[offset:offset+200]]
+                marks = ",".join("?" for _ in keys)
+                for table, column in (("personal_audio","file_id"), ("private_media","value")):
+                    async with db.execute(
+                        f"SELECT link,{column} FROM {table} WHERE owner=? AND kind='audio' AND link IN ({marks})",
+                        (owner, *keys)) as cursor:
+                        saved.update(await cursor.fetchall())
+    for i, (tid, name, artist) in enumerate(tracks, 1):
+        label = f"{i}. {name} — {artist}"[:300]
+        lines.append(f'<a href="https://open.spotify.com/track/{tid}">{html.escape(label)}</a>')
+        if len(lines) >= 15 or sum(map(len,lines)) > 2600:
+            await send(chat, "\n".join(lines), disable_web_page_preview=True)
+            lines.clear()
+    if lines:
+        await send(chat, "\n".join(lines), disable_web_page_preview=True)
+    for tid, _, _ in tracks:
+        file_id = saved.pop("Spotify:open.spotify.com/track/" + tid, None)
+        if file_id:
+            try:
+                await bot.send_audio(chat_id=chat, audio=file_id)
+            except TelegramBadRequest:
+                logging.info("Сақталған аудио қолжетімсіз")
