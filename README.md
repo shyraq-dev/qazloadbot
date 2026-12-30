@@ -34,7 +34,7 @@ python bot.py
 - Suno ашық беттегі атауды, түпнұсқа сілтемесін және жеке кітапхана батырмасын көрсетеді. Екі музыка қызметінен де бот дыбыс файлын көшірмейді.
 - Threads ашық жазбасының мәтіні хабарлама және threads.txt файлы түрінде жіберіледі. Бот жазба кодымен сәйкес келетін бет деректерінен 20-ға дейін сурет пен бейне алады. Олар табылмаса, сілтеменің алдын ала көрінісін қолданады. Бұл жағдайда мәтін қысқаруы немесе тек мұқаба көрінуі мүмкін. Жабық немесе қолжетімсіз жазбалар үшін ашу батырмасы қалады.
 
-Барлық жергілікті сынақты `python -m unittest test_qazload test_platforms test_transfers test_posts test_media test_shutdown test_upload test_latency test_progress test_sources test_threads` арқылы орында.
+Барлық жергілікті сынақты `python -m unittest test_qazload test_platforms test_transfers test_posts test_media test_shutdown test_upload test_latency test_progress test_sources test_threads test_btch` арқылы орында.
 
 ## Жеке аудио және файл жіберу
 
@@ -91,3 +91,16 @@ python -m venv .sav
 ```
 
 .env ішінде SPOTDL_PYTHON=.spot/bin/python және SAVIFY_PYTHON=.sav/bin/python, сондай-ақ өз SPOTIFY_CLIENT_ID және SPOTIFY_CLIENT_SECRET мәндеріңді көрсет. Ботты жоба қалтасынан іске қос. Қолданылмайтын провайдердің жолын бос қалдыр. Termux-та осы қосымша пакеттердің орнатылуы тексерілмеген.
+
+## Threads үшін btch-downloader
+
+Termux-та жоба қалтасында орында.
+
+```sh
+pkg install nodejs
+npm install --ignore-scripts --no-audit --no-fund
+```
+
+.env файлына BTCH_THREADS=1 қосып, ботты қайта іске қос. Қосылғанда ашық Threads жазбасының сілтемесі сұрау параметрлерінсіз btch сыртқы қызметіне жіберіледі. BTCH_THREADS=0 немесе бос мән сыртқы сұрауды өшіреді. Pinterest баптауы бөлек сақталады.
+
+Бот кітапхананың threads() функциясын және бетті оқуды қатар орындайды. Кітапхана бір бейне немесе сурет береді. Мәтін мен аралас жинақтар ашық беттен алынады. Кітапхана істемесе, бот беттегі деректерді қолданады.
