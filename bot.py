@@ -4,6 +4,8 @@ QazLoad Bot
 """
 
 import asyncio
+from fast_upload import upload
+from platforms import photo_source, send_post_image
 from collections import OrderedDict
 import threading
 import logging
@@ -257,11 +259,13 @@ async def safe_edit_message(chat_id: str, message_id: int, text: str, **kwargs):
         return None
 
 # ---------- Keyboard ----------
-def quality_keyboard(prefix: str):
+def quality_keyboard(prefix: str, url=""):
     builder = InlineKeyboardBuilder()
     for q in QUALITY_OPTIONS:
         display = q + "p" if q.isdigit() else {"audio": "Дыбыс", "auto": "Үздік", "preview": "Мұқаба"}[q]
         builder.button(text=display, callback_data=f"{prefix}|{q}")
+    if photo_source(url):
+        builder.button(text="🖼 Сурет", callback_data=f"{prefix}|photo")
     builder.button(text="Бас тарту", callback_data=f"{prefix}|cancel")
     builder.adjust(3)
     return builder.as_markup()
@@ -362,15 +366,21 @@ async def run_ydl_in_thread(opts: dict, url: str):
 
 
 # ---------- Telethon ----------
+telethon_reason = "Байланыс әлі тексерілмеді."
+UPLOAD_WORKERS = max(1, min(8, int(os.getenv("TELETHON_WORKERS") or 4)))
+
+
 async def init_telethon():
-    global telethon_client
+    global telethon_client, telethon_reason
     if not TELETHON_API_ID or not TELETHON_API_HASH:
+        telethon_reason = "TELETHON_API_ID немесе TELETHON_API_HASH көрсетілмеген."
         logger.warning("⚠️ Telethon параметрлері жоқ — үлкен файлдар жіберілмейді.")
         return
 
     try:
         from telethon import TelegramClient
     except ImportError as exc:
+        telethon_reason = "Telethon кітапханасы жүктелмеді."
         logger.warning("Telethon қолжетімсіз (%s). Үлкен файлдарды жіберу өшірілді.", exc)
         return
 
@@ -381,11 +391,15 @@ async def init_telethon():
         if not await telethon_client.is_user_authorized():
             await telethon_client.disconnect()
             telethon_client = None
+            telethon_reason = "Telethon сеансы расталмаған. TELETHON_SESSION жолын тексер."
             logger.warning("Telethon сеансы расталмаған")
             return
+        from telethon.crypto import aes
+        logger.info("cryptg=%s, workers=%d", bool(getattr(aes, "cryptg", None)), UPLOAD_WORKERS)
         me = await telethon_client.get_me()
         logger.info("✅ Telethon іске қосылды: @%s", me.username or me.id)
     except Exception as e:
+        telethon_reason = "Telethon қосылмады. Журналды тексер."
         logger.exception("❌ Telethon іске қосылу қатесі: %s", e)
         telethon_client = None
 
@@ -439,10 +453,14 @@ async def send_file_telethon(user_id: int, file_path: Path, caption: Optional[st
 
         logger.info("📤 Telethon upload: %s (%s) -> user %s", file_path.name, human_size(file_size), user_id)
 
+        from telethon.utils import get_attributes
+        attributes, mime_type = get_attributes(str(file_path), supports_streaming=True)
+        handle = await upload(telethon_client, file_path, UPLOAD_WORKERS)
         kwargs = {
-            "part_size_kb": 512,
+            "attributes": attributes,
+            "mime_type": mime_type,
             "entity": user_id,  # INT user_id — ең қарапайым
-            "file": str(file_path),
+            "file": handle,
             "caption": caption or f"📥 {file_path.name}\n@QazLoadBot",
             "force_document": False,
             "parse_mode": None,
@@ -466,6 +484,16 @@ async def download_and_send(chat_id: str, status_msg_id: int, url: str, choice: 
     loop = asyncio.get_running_loop()
 
     started = time.monotonic()
+    if choice == "photo":
+        async with download_semaphore:
+            try:
+                ok = await send_post_image(bot, chat_id_str, url)
+                text = "✅ Сурет жіберілді." if ok else "Ашық сурет табылмады. Жазбаның толық сілтемесін жібер."
+            except Exception:
+                logger.exception("Сурет жіберу қатесі")
+                text = "Суретті алу немесе жіберу мүмкін болмады."
+            await safe_edit_message(chat_id_str, status_msg_id, text)
+        return
     key = (chat_id_str, user_id, url, choice) if (
         user_id and str(user_id) == chat_id_str and not cookies and choice != "preview"
     ) else None
@@ -703,14 +731,14 @@ async def send_via_telethon(chat_id_str, status_msg_id, file_path, size, user_id
 @router.message(Command(commands=["start", "help"]))
 async def cmd_start(message: Message):
     await safe_send_message(str(message.chat.id), (
-        "Сәлем! Сілтеме жібер. Threads жазбасынан ашық бейне немесе сурет аламын. Spotify мен Suno үшін атауы мен ашу батырмасын көрсетемін.\n"
+        "Сәлем! YouTube, Instagram, TikTok, VK, Spotify, Suno және Threads сілтемелерін қабылдаймын. Instagram, TikTok және VK жазбалары үшін «Сурет» батырмасын таңда. Threads жазбасынан ашық бейне немесе сурет аламын. Spotify мен Suno үшін атауы мен ашу батырмасын көрсетемін.\n"
         "Бейне сапасы 144p мен 4320p аралығында. Қолжетімді сапа бастапқы бейнеге байланысты.\n"
         "«Үздік» ең жоғары сапаны таңдайды. «Дыбыс» MP3 файлын, «Мұқаба» суретті жүктейді.\n"
         "Жеке чатта өз аудиоңның сипаттамасына бір Spotify немесе Suno сілтемесін жаз. Кейін сол сілтемені жіберсең, файлды қайта аласың. Байланысты өшіру үшін /unlink және сілтемені жібер.\n"
         f"Бір хабарламаға {MAX_LINKS_PER_MESSAGE} сілтемеге дейін қабылдаймын.\n"
         f"Осы чаттағы файл шегі — {human_size(TELEGRAM_UPLOAD_THRESHOLD)}.\n"
         + (f"Үлкен файлдар жеке чатыңа жіберіледі ({human_size(TELETHON_LIMIT)} дейін)." if telethon_client
-           else "Үлкен файлдарды жіберу өшірулі.")
+           else "Үлкен файлдарды жіберу өшірулі. " + telethon_reason)
     ))
 
 
@@ -766,7 +794,7 @@ async def handle_message(message: Message):
         timer = asyncio.get_running_loop().call_later(900, PENDING_JOBS.pop, key, None)
         prompt = await safe_send_message(
             chat, f"<code>{html.escape(url[:500])}</code>\nСапаны таңда. Таңдауға 15 минут беріледі.",
-            reply_markup=quality_keyboard(key), disable_web_page_preview=True,
+            reply_markup=quality_keyboard(key, url), disable_web_page_preview=True,
         )
         if not prompt:
             timer.cancel()
@@ -787,7 +815,7 @@ async def process_quality(callback: CallbackQuery):
             error = "Таңдау мерзімі аяқталды немесе сұрау өңделді."
         elif job[:2] != (str(message.chat.id), callback.from_user.id):
             error = "Сапаны сілтемені жіберген адам ғана таңдай алады."
-        elif choice not in QUALITY_OPTIONS + ["cancel"]:
+        elif choice not in QUALITY_OPTIONS + ["cancel", "photo"]:
             error = "Мұндай сапа жоқ."
         else:
             chat, owner, url = PENDING_JOBS.pop(key)
@@ -819,6 +847,19 @@ async def main():
         await bot.session.close()
 
 
+async def setup_session():
+    from telethon import TelegramClient
+    if not TELETHON_API_ID or not TELETHON_API_HASH:
+        raise SystemExit(".env ішіндегі TELETHON_API_ID және TELETHON_API_HASH мәндерін тексер.")
+    os.umask(0o077)
+    Path(TELETHON_SESSION).parent.mkdir(parents=True, exist_ok=True)
+    async with TelegramClient(TELETHON_SESSION, TELETHON_API_ID, TELETHON_API_HASH) as client:
+        if await client.is_user_authorized():
+            print("Сеанс дайын. Ботты іске қосуға болады.")
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    import sys
+    asyncio.run(setup_session() if "--setup-session" in sys.argv else main())
+
 
