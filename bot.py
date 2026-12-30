@@ -196,7 +196,7 @@ def make_progress_hook(chat_id: str, msg_id: int, loop: asyncio.AbstractEventLoo
             return
 
         current_time = time.time()
-        if status == "downloading" and (current_time - last_update["time"] < 3):
+        if current_time - last_update["time"] < 3:
             return
         last_update["time"] = current_time
 
@@ -206,7 +206,6 @@ def make_progress_hook(chat_id: str, msg_id: int, loop: asyncio.AbstractEventLoo
         eta = d.get("eta") or 0
         percent = (downloaded / total * 100) if total else 0.0
 
-    if status == "downloading":
         bar = make_progress_bar(percent)
         txt = (f"🔽 <b>Жүктеліп жатыр:</b> {percent:.1f}%\n{bar}\n"
                f"{human_size(int(downloaded))} / {human_size(int(total))}\n"
