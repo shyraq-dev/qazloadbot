@@ -4,6 +4,7 @@ QazLoad Bot
 """
 
 import asyncio
+from collections import OrderedDict
 import threading
 import logging
 import os
@@ -173,7 +174,7 @@ def make_progress_bar(percent: float, length: int = 12) -> str:
 
 def make_progress_hook(chat_id: str, msg_id: int, loop: asyncio.AbstractEventLoop):
     last_text = {"value": ""}
-    last_update = {"time": 0.0}
+    last_update = {"time": time.time()}
 
     async def _edit(text: str):
         try:
@@ -188,11 +189,14 @@ def make_progress_hook(chat_id: str, msg_id: int, loop: asyncio.AbstractEventLoo
 
     def hook(d):
         status = d.get("status")
-        if status not in ("downloading", "finished"):
+        if status == "finished":
+            logger.info("Бөлік дайын: %.2f с", d.get("elapsed") or 0)
+            return
+        if status != "downloading":
             return
 
         current_time = time.time()
-        if status == "downloading" and (current_time - last_update["time"] < 1.5):
+        if status == "downloading" and (current_time - last_update["time"] < 3):
             return
         last_update["time"] = current_time
 
@@ -202,13 +206,11 @@ def make_progress_hook(chat_id: str, msg_id: int, loop: asyncio.AbstractEventLoo
         eta = d.get("eta") or 0
         percent = (downloaded / total * 100) if total else 0.0
 
-        if status == "downloading":
-            bar = make_progress_bar(percent)
-            txt = (f"🔽 <b>Жүктеліп жатыр:</b> {percent:.1f}%\n{bar}\n"
-                   f"{human_size(int(downloaded))} / {human_size(int(total))}\n"
-                   f"⚡ {human_size(int(speed))}/s | ⏱ {int(eta)}s қалды")
-        else:
-            txt = "✅ Жүктеу аяқталды, файл өңделуде..."
+    if status == "downloading":
+        bar = make_progress_bar(percent)
+        txt = (f"🔽 <b>Жүктеліп жатыр:</b> {percent:.1f}%\n{bar}\n"
+               f"{human_size(int(downloaded))} / {human_size(int(total))}\n"
+               f"⚡ {human_size(int(speed))}/s | ⏱ {int(eta)}s қалды")
 
         if txt != last_text["value"]:
             last_text["value"] = txt
@@ -275,6 +277,7 @@ def build_ydl_opts(outtmpl: str, choice: str, cookies: Optional[str], progress_h
         "no_warnings": True,
         "progress_hooks": [progress_hook] if progress_hook else [],
         "progress_interval": 0.5,
+        "noprogress": True,
         "writesubtitles": False,
         "writethumbnail": False,
         "merge_output_format": "mp4",
@@ -316,7 +319,7 @@ def build_ydl_opts(outtmpl: str, choice: str, cookies: Optional[str], progress_h
         height = int(choice)
         opts = {
             **common,
-            "format": f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={height}]+bestaudio/best[height<={height}]",
+            "format": f"best[height={height}][ext=mp4][vcodec!=none][acodec!=none]/bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={height}]+bestaudio/best[height<={height}]",
             "merge_output_format": "mp4",
         }
         return opts
@@ -455,11 +458,32 @@ async def send_file_telethon(user_id: int, file_path: Path, caption: Optional[st
         raise
 
 # ---------- Core functions ----------
+# Short-lived, private, exact-link Telegram reuse. No cross-user sharing.
+_recent_files = OrderedDict()
+
+
 async def download_and_send(chat_id: str, status_msg_id: int, url: str, choice: str, user_id: Optional[int] = None, cookies: Optional[str] = None):
     chat_id_str = str(chat_id)
     loop = asyncio.get_running_loop()
 
+    started = time.monotonic()
+    key = (chat_id_str, user_id, url, choice) if (
+        user_id and str(user_id) == chat_id_str and not cookies and choice != "preview"
+    ) else None
+    while _recent_files and next(iter(_recent_files.values()))[0] <= started:
+        _recent_files.popitem(last=False)
+    if key in _recent_files:
+        _, file_id, name, size = _recent_files[key]
+        result = await send_via_bot_api(chat_id_str, status_msg_id, Path(name), size, reuse=file_id)
+        if result is False:
+            return
+        if result is True:
+            await save_download_record(chat_id_str, str(user_id), url, name, size)
+            return
+
     async with download_semaphore:
+        acquired = time.monotonic()
+        logger.info("Сұрау %s, кезекте %.2f с", status_msg_id, acquired - started)
         tmpdir = Path(tempfile.mkdtemp(prefix="qazload_"))
         logger.info("📁 Temp dir: %s", tmpdir)
 
@@ -506,12 +530,12 @@ async def download_and_send(chat_id: str, status_msg_id: int, url: str, choice: 
 
             file_path = select_best_file(files, choice)
             size = file_path.stat().st_size
-            logger.info("📦 Таңдалған файл: %s (%s)", file_path.name, human_size(size))
+            logger.info("Сұрау %s, жүктеу және өңдеу %.2f с (%s)", status_msg_id, time.monotonic() - acquired, human_size(size))
 
             if size > TELEGRAM_UPLOAD_THRESHOLD:
                 sent = await send_via_telethon(chat_id_str, status_msg_id, file_path, size, user_id=user_id)
             else:
-                sent = await send_via_bot_api(chat_id_str, status_msg_id, file_path, size)
+                sent = await send_via_bot_api(chat_id_str, status_msg_id, file_path, size, cache_key=key)
             if sent:
                 await save_download_record(chat_id_str, str(user_id or "unknown"), url, file_path.name, size)
 
@@ -606,15 +630,10 @@ def select_best_file(files: List[Path], choice: str) -> Path:
 UPLOAD_TIMEOUT = max(1, int(os.getenv("BOT_UPLOAD_TIMEOUT") or 600))
 
 
-async def send_via_bot_api(chat_id_str: str, status_msg_id: int, file_path: Path, size: int):
-    await safe_edit_message(
-        chat_id_str,
-        status_msg_id,
-        f"📤 {html.escape(file_path.name)} ({human_size(size)}) — Telegram арқылы жіберілуде..."
-    )
-
+async def send_via_bot_api(chat_id_str: str, status_msg_id: int, file_path: Path, size: int, *, cache_key=None, reuse=None):
+    started = time.monotonic()
     try:
-        fobj = FSInputFile(str(file_path), filename=file_path.name, chunk_size=262144)
+        fobj = reuse or FSInputFile(str(file_path), filename=file_path.name, chunk_size=262144)
         ext = file_path.suffix.lower()
         caption_text = f"📥 <b>{html.escape(file_path.name)}</b>\n{human_size(size)} — @QazLoadBot"
 
@@ -627,6 +646,12 @@ async def send_via_bot_api(chat_id_str: str, status_msg_id: int, file_path: Path
             sent = await bot.send_photo(chat_id=chat_id_str, photo=fobj, caption=caption_text, request_timeout=UPLOAD_TIMEOUT)
         else:
             sent = await bot.send_document(chat_id=chat_id_str, document=fobj, caption=caption_text, request_timeout=UPLOAD_TIMEOUT)
+    except TelegramBadRequest:
+        if reuse:
+            return None
+        logger.exception("Telegram файлды қабылдамады")
+        await safe_edit_message(chat_id_str, status_msg_id, "Telegram файлды қабылдамады.")
+        return False
     except (TelegramNetworkError, TimeoutError, ConnectionError) as exc:
         # Delivery may already have succeeded. Don't send a duplicate.
         logger.warning("Telegram upload unconfirmed (%d bytes, timeout=%ds): %s",
@@ -642,6 +667,15 @@ async def send_via_bot_api(chat_id_str: str, status_msg_id: int, file_path: Path
         await safe_edit_message(chat_id_str, status_msg_id, "Файл жіберілмеді. Сапасын төмендетіп көр.")
         return False
     if sent:
+        logger.info("Сұрау %s, Telegram %.2f с, file_id=%s", status_msg_id,
+                    time.monotonic() - started, bool(reuse))
+        if cache_key and isinstance(sent, Message):
+            media = sent.video or sent.audio or sent.document
+            if media:
+                _recent_files[cache_key] = (time.monotonic() + 900, media.file_id, file_path.name, size)
+                _recent_files.move_to_end(cache_key)
+                if len(_recent_files) > 128:
+                    _recent_files.popitem(last=False)
         await safe_edit_message(chat_id_str, status_msg_id, "✅ Файл жіберілді.")
     return bool(sent)
 
@@ -761,15 +795,18 @@ async def process_quality(callback: CallbackQuery):
     if error:
         await callback.answer(error, show_alert=True)
         return
-    try:
-        await callback.answer()
-    except TelegramBadRequest:
-        logger.debug("Батырмаға жауап беру мерзімі аяқталды")
+    async def acknowledge():
+        try:
+            await callback.answer("Сұрау қабылданды")
+        except (TelegramBadRequest, TelegramNetworkError):
+            logger.debug("Батырма жауабы жетпеді")
+
     if choice == "cancel":
-        await safe_edit_message(chat, message.message_id, "Сұрау тоқтатылды.", reply_markup=None)
+        await asyncio.gather(acknowledge(), safe_edit_message(
+            chat, message.message_id, "Сұрау тоқтатылды.", reply_markup=None))
         return
-    await safe_edit_message(chat, message.message_id, "Сұрау кезекке қосылды…", reply_markup=None)
-    await download_and_send(chat, message.message_id, url, choice, user_id=owner)
+    await asyncio.gather(acknowledge(), download_and_send(
+        chat, message.message_id, url, choice, user_id=owner))
 
 
 async def main():
@@ -785,3 +822,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
