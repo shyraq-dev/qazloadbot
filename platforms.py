@@ -43,7 +43,7 @@ class Tags(HTMLParser):
 async def metadata(name, url):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
         for _ in range(4):
-            if platform(url) != name:
+            if (platform(url) or photo_source(url)) != name:
                 break
             url = "https:" + url[url.index(":") + 1:]
             if name == "Spotify" and urlsplit(url).hostname == "open.spotify.com":
@@ -164,3 +164,42 @@ async def personal_audio(db_path, user, url, attachment=None, remove=False):
                                   (user, key)) as cursor:
                 return await cursor.fetchone()
         await db.commit()
+
+
+PHOTO_HOSTS = {
+    "Instagram": ("instagram.com", "m.instagram.com"),
+    "TikTok": ("tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"),
+    "VK": ("vk.com", "m.vk.com", "vk.ru", "m.vk.ru"),
+}
+
+
+def photo_source(url):
+    try:
+        parsed = urlsplit(url)
+        host = parsed.netloc.lower().removeprefix("www.")
+        for name, hosts in PHOTO_HOSTS.items():
+            if parsed.scheme in ("http", "https") and host in hosts:
+                return name
+    except ValueError:
+        pass
+    return None
+
+
+async def send_post_image(client, chat, url):
+    name = photo_source(url)
+    if not name:
+        return False
+    tags = await metadata(name, url)
+    path = tags.get("_path", urlsplit(url).path)
+    if not any(token in path for token in {
+        "Instagram": ("/p/",), "TikTok": ("/photo/",), "VK": ("/photo", "/wall")
+    }[name]) or tags.get("og:video") or tags.get("og:video:url"):
+        return False
+    src = tags.get("og:image:secure_url") or tags.get("og:image") or tags.get("twitter:image")
+    if not src or not src.startswith("https://"):
+        return False
+    try:
+        await client.send_photo(chat_id=chat, photo=src, request_timeout=120)
+    except TelegramBadRequest:
+        await client.send_document(chat_id=chat, document=src, request_timeout=120)
+    return True
