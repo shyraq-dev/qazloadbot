@@ -31,6 +31,7 @@ class Tags(HTMLParser):
     def __init__(self):
         super().__init__()
         self.values = {}
+        self.images = []
 
     def handle_starttag(self, tag, attrs):
         if tag == "meta":
@@ -38,6 +39,8 @@ class Tags(HTMLParser):
             key = data.get("property") or data.get("name")
             if key and data.get("content"):
                 self.values.setdefault(key.lower(), data["content"])
+                if key.lower() == "og:image" and len(self.images) < 20:
+                    self.images.append(data["content"])
 
 
 async def metadata(name, url):
@@ -65,7 +68,7 @@ async def metadata(name, url):
                     parser.feed(decode.decode(chunk))
                     if res.content.total_bytes > 2_000_000:
                         break
-                return {**parser.values, "_path": urlsplit(url).path}
+                return {"_images": parser.images, **parser.values, "_path": urlsplit(url).path}
     return {}
 
 
@@ -78,7 +81,7 @@ def threads_media(tags):
     return None
 
 
-async def handle_platform(bot, send, chat, url):
+async def handle_platform(bot, send, chat, url, actions=None):
     name = platform(url)
     if not name:
         return False
@@ -106,6 +109,13 @@ async def handle_platform(bot, send, chat, url):
             media = threads_media(tags)
             if media:
                 kind, src = media
+                if kind == "video" and actions:
+                    cover = threads_media({"og:image": tags.get("og:image") or ""})
+                    key = actions(src, cover[1] if cover else None)
+                    buttons.button(text="Дыбыс", callback_data=f"{key}|audio")
+                    if cover:
+                        buttons.button(text="Мұқаба", callback_data=f"{key}|cover")
+                    markup = buttons.adjust(1, 2).as_markup()
                 method = bot.send_video if kind == "video" else bot.send_photo
                 try:
                     await method(chat_id=chat, caption=text, reply_markup=markup, **{kind: src})
@@ -123,6 +133,13 @@ async def handle_platform(bot, send, chat, url):
                                     raise ValueError("Файл тым үлкен")
                     file = BufferedInputFile(bytes(data), "threads.mp4" if kind == "video" else "threads.jpg")
                     await bot.send_document(chat_id=chat, document=file, caption=text, reply_markup=markup)
+                if kind == "photo":
+                    for image in dict.fromkeys(tags.get("_images", [])):
+                        if image != src and threads_media({"og:image": image}):
+                            try:
+                                await bot.send_photo(chat_id=chat, photo=image)
+                            except TelegramAPIError:
+                                break
                 return True
     except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError):
         logging.info("%s сілтемесін толық өңдеу мүмкін болмады", name)
@@ -167,6 +184,7 @@ async def personal_audio(db_path, user, url, attachment=None, remove=False):
 
 
 PHOTO_HOSTS = {
+    "YouTube": ("youtube.com", "m.youtube.com"),
     "Instagram": ("instagram.com", "m.instagram.com"),
     "TikTok": ("tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"),
     "VK": ("vk.com", "m.vk.com", "vk.ru", "m.vk.ru"),
@@ -185,21 +203,45 @@ def photo_source(url):
     return None
 
 
-async def send_post_image(client, chat, url):
+def post_candidate(url):
     name = photo_source(url)
     if not name:
         return False
+    parts = urlsplit(url)
+    return parts.hostname in ("vm.tiktok.com", "vt.tiktok.com") or any(
+        token in parts.path for token in {
+            "YouTube": ("/post/",), "Instagram": ("/p/",),
+            "TikTok": ("/photo/", "/t/"), "VK": ("/photo", "/wall")
+        }[name]
+    )
+
+
+async def send_post_image(client, chat, url):
+    if not post_candidate(url):
+        return False
+    name = photo_source(url)
     tags = await metadata(name, url)
     path = tags.get("_path", urlsplit(url).path)
-    if not any(token in path for token in {
-        "Instagram": ("/p/",), "TikTok": ("/photo/",), "VK": ("/photo", "/wall")
-    }[name]) or tags.get("og:video") or tags.get("og:video:url"):
+    if name == "TikTok" and "/photo/" not in path:
         return False
-    src = tags.get("og:image:secure_url") or tags.get("og:image") or tags.get("twitter:image")
-    if not src or not src.startswith("https://"):
+    if name != "TikTok" and (any(tags.get(k) for k in (
+            "og:video", "og:video:url", "og:video:secure_url")) or
+            tags.get("og:type", "").startswith("video")):
         return False
-    try:
-        await client.send_photo(chat_id=chat, photo=src, request_timeout=120)
-    except TelegramBadRequest:
-        await client.send_document(chat_id=chat, document=src, request_timeout=120)
-    return True
+    links = tags.get("_images") or [tags.get("og:image:secure_url") or
+                                     tags.get("og:image") or tags.get("twitter:image")]
+    sent = False
+    for src in dict.fromkeys(links):
+        if not src or not src.startswith("https://"):
+            continue
+        if name == "YouTube" and not urlsplit(src).netloc.endswith((".ggpht.com", ".googleusercontent.com")):
+            continue
+        try:
+            await client.send_photo(chat_id=chat, photo=src, request_timeout=120)
+        except TelegramBadRequest:
+            try:
+                await client.send_document(chat_id=chat, document=src, request_timeout=120)
+            except TelegramBadRequest:
+                continue
+        sent = True
+    return sent
