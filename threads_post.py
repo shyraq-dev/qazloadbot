@@ -35,7 +35,7 @@ def extract(post):
             video = item["video_url"]
         if video:
             media.append(("video", video, photo))
-        elif photo and item.get("media_type") != 2:
+        elif photo:
             media.append(("photo", photo, None))
     return caption if isinstance(caption, str) else "", media
 
@@ -50,7 +50,7 @@ class PostParser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         if tag == "script":
-            self.script = dict(attrs).get("type") == "application/json"
+            self.script = dict(attrs).get("type") in ("application/json", "application/ld+json")
 
     def handle_endtag(self, tag):
         if tag == "script":
@@ -68,6 +68,18 @@ class PostParser(HTMLParser):
             if isinstance(node, list):
                 stack.extend(node)
             elif isinstance(node, dict):
+                link = node.get("url") or node.get("mainEntityOfPage")
+                if isinstance(link, dict):
+                    link = link.get("@id")
+                if isinstance(link, str) and code(link.split("?")[0]) == self.target and node.get("@type") in (
+                        "SocialMediaPosting", "DiscussionForumPosting", "VideoObject"):
+                    text = node.get("articleBody") or node.get("description")
+                    if isinstance(text, str) and not self.text:
+                        self.text = text
+                    video = node.get("video") or node
+                    if isinstance(video, dict) and allowed(video.get("contentUrl")) and not score(self.media)[0]:
+                        thumb = video.get("thumbnailUrl")
+                        self.media = [("video", video["contentUrl"], thumb if allowed(thumb) else None)]
                 if node.get("code") == self.target or node.get("shortcode") == self.target:
                     try:
                         text, media = extract(node)
@@ -92,6 +104,8 @@ def content(tags):
     if video and not score(media)[0] and len(media) <= 1:
         return text, [("video", video, images[0] if images else None)]
     if media:
+        if images and len(media) == 1 and media[0][0] == "video" and not media[0][2]:
+            media = [("video", media[0][1], images[0])]
         return text, media
     return text, [("photo", i, None) for i in dict.fromkeys(images)]
 
@@ -146,9 +160,13 @@ def combine(page, extra):
     body, media = content(page)
     if len(media) > 1 and extra[0] == "video" and not score(media)[0]:
         return {**page, "_media": [extra] + [i for i in media if i[1] != extra[2]][:19]}
+    if len(media) == 1 and media[0][0] == "video" and not media[0][2] and extra[0] == "photo":
+        return {**page, "_media": [("video", media[0][1], extra[1])]}
     if len(media) > 1 or (media and media[0][0] == "video" and extra[0] == "photo"):
         return page
     if extra[0] == "video" and not extra[2] and media:
         cover = media[0][1] if media[0][0] == "photo" else media[0][2]
         extra = ("video", extra[1], cover)
+    if extra[0] == "photo" and media:
+        return page
     return {**page, "_text": body, "_media": [extra], "_fallback": media}
