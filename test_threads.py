@@ -81,3 +81,29 @@ class Threads(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(str(http.get.call_args.args[0]).endswith("?x=%2F"))
         self.assertEqual(client.send_video.await_count, 2)
         self.assertTrue(client.send_video.call_args.kwargs["supports_streaming"])
+
+    async def test_redirect_preserves_post(self):
+        client, send = AsyncMock(), AsyncMock()
+        page = {"_path":"/@a/post/ABC", "og:description":"Жазба", "og:image":IMAGE}
+        with patch("platforms.metadata", side_effect=[page, RuntimeError()]), \
+                patch("platforms.btch_media", side_effect=RuntimeError()):
+            await handle_platform(client, send, "1", "https://threads.com/share/abc")
+        client.send_photo.assert_awaited_once()
+        self.assertEqual(send.call_args.args[1], "Жазба")
+        client.send_document.assert_not_awaited()
+
+    async def test_video_failure_keeps_photo_and_text(self):
+        client, send = AsyncMock(), AsyncMock()
+        with patch("platforms.metadata", side_effect=[{"og:image":IMAGE,"og:description":"Жазба"}, {"og:video":VIDEO}]), \
+                patch("platforms.deliver_thread", side_effect=[ValueError(),None]) as deliver:
+            await handle_platform(client, send, "1", URL)
+        self.assertEqual([c.args[2:4] for c in deliver.await_args_list], [("video",VIDEO),("photo",IMAGE)])
+        self.assertEqual(send.await_args_list[0].args[1], "Жазба")
+
+    def test_video_jsonld(self):
+        parser = PostParser("/@a/post/ABC")
+        parser.feed('<script type="application/ld+json">' + json.dumps({
+            "@type":"SocialMediaPosting","url":URL,"articleBody":"Мәтін",
+            "video":{"contentUrl":VIDEO,"thumbnailUrl":IMAGE}}) + '</script>')
+        self.assertEqual(parser.media, [("video", VIDEO, IMAGE)])
+        self.assertEqual(parser.text, "Мәтін")
