@@ -130,7 +130,7 @@ async def btch_media(url):
     try:
         proc = await asyncio.create_subprocess_exec(
             "node", str(Path(__file__).with_name("threads.cjs")), link,
-            env={k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ},
+            env={k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "NODE_USE_ENV_PROXY", "NODE_EXTRA_CA_CERTS", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY") if k in os.environ},
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), 12)
