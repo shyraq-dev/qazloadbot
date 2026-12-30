@@ -34,7 +34,6 @@ from aiogram.exceptions import (
     TelegramBadRequest,
     TelegramRetryAfter,
 )
-from telethon import TelegramClient
 
 load_dotenv()
 
@@ -86,7 +85,7 @@ router = Router()
 dp.include_router(router)
 
 download_semaphore = asyncio.Semaphore(CONCURRENT_DOWNLOADS)
-telethon_client: Optional[TelegramClient] = None
+telethon_client = None
 PENDING_JOBS: Dict[str, tuple[str, int, str]] = {}
 pending_jobs_lock = asyncio.Lock()
 
@@ -364,6 +363,12 @@ async def init_telethon():
     global telethon_client
     if not TELETHON_API_ID or not TELETHON_API_HASH:
         logger.warning("⚠️ Telethon параметрлері жоқ — үлкен файлдар жіберілмейді.")
+        return
+
+    try:
+        from telethon import TelegramClient
+    except ImportError as exc:
+        logger.warning("Telethon қолжетімсіз (%s). Үлкен файлдарды жіберу өшірілді.", exc)
         return
 
     try:
