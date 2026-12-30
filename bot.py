@@ -749,6 +749,19 @@ async def handle_message(message: Message):
         return
     chat = str(message.chat.id)
     links = find_links(message.text or message.caption or "")
+    # A private library export carries its link key in the filename.
+    if not links and getattr(message.chat, "type", None) == "private" and not (message.text or message.caption):
+        audio = getattr(message, "audio", None)
+        item = audio or getattr(message, "document", None)
+        match = re.fullmatch(
+            r"(?:.+ - )?(suno-s|suno-song|spotify-track)-([A-Za-z0-9_-]{1,80})"
+            r"(?: \(\d+\))?\.(?:mp3|m4a|ogg|flac|wav)",
+            getattr(item, "file_name", "") or "",
+        )
+        if match and (audio or (getattr(item, "mime_type", "") or "").startswith("audio/")):
+            prefix = {"suno-s": "https://suno.com/s/", "suno-song": "https://suno.com/song/",
+                      "spotify-track": "https://open.spotify.com/track/"}[match[1]]
+            links = [prefix + match[2]]
     if not links:
         if message.chat.type == "private":
             await safe_send_message(chat, "Бейненің сілтемесін жібер.")

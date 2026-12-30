@@ -81,3 +81,18 @@ class CoverDelivery(unittest.IsolatedAsyncioTestCase):
                 await handle_platform(client, AsyncMock(), 1, url)
             self.assertIs(client.send_document.await_args.kwargs["document"], file)
             client.send_photo.assert_not_awaited()
+
+    async def test_private_import_by_filename(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bot, "DB_PATH", tmp+"/db"), \
+                patch.object(bot, "bot", AsyncMock()) as client, patch.object(bot, "safe_send_message", AsyncMock()):
+            for tag, url in [("suno-s", "https://suno.com/s/"),
+                             ("spotify-track", "https://open.spotify.com/track/")]:
+                m = NS(chat=NS(id=7,type="private"),from_user=NS(id=7),sender_chat=None,
+                       text=None,caption=None,audio=NS(file_name=f"Song - {tag}-abc.mp3",file_id=tag))
+                await bot.handle_message(m)
+                m.audio = None
+                m.text = url+"abc?si=test"
+                await bot.handle_message(m)
+                client.send_audio.assert_awaited_once_with(chat_id="7",audio=tag)
+                client.send_audio.reset_mock()
+                self.assertFalse(await bot.personal_audio(bot.DB_PATH,8,m.text,many=True))
