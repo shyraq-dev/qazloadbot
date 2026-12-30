@@ -5,7 +5,7 @@ QazLoad Bot
 
 import asyncio
 from fast_upload import upload
-from platforms import photo_source, send_post_image
+from platforms import post_candidate, send_post_image
 from collections import OrderedDict
 import threading
 import logging
@@ -90,7 +90,7 @@ dp.include_router(router)
 
 download_semaphore = asyncio.Semaphore(CONCURRENT_DOWNLOADS)
 telethon_client = None
-PENDING_JOBS: Dict[str, tuple[str, int, str]] = {}
+PENDING_JOBS: Dict[str, tuple[str, int, str] | tuple[str, int, str, Optional[str]]] = {}
 pending_jobs_lock = asyncio.Lock()
 
 # ---------- Config Validation ----------
@@ -264,7 +264,7 @@ def quality_keyboard(prefix: str, url=""):
     for q in QUALITY_OPTIONS:
         display = q + "p" if q.isdigit() else {"audio": "Дыбыс", "auto": "Үздік", "preview": "Мұқаба"}[q]
         builder.button(text=display, callback_data=f"{prefix}|{q}")
-    if photo_source(url):
+    if post_candidate(url):
         builder.button(text="🖼 Сурет", callback_data=f"{prefix}|photo")
     builder.button(text="Бас тарту", callback_data=f"{prefix}|cancel")
     builder.adjust(3)
@@ -731,10 +731,10 @@ async def send_via_telethon(chat_id_str, status_msg_id, file_path, size, user_id
 @router.message(Command(commands=["start", "help"]))
 async def cmd_start(message: Message):
     await safe_send_message(str(message.chat.id), (
-        "Сәлем! YouTube, Instagram, TikTok, VK, Spotify, Suno және Threads сілтемелерін қабылдаймын. Instagram, TikTok және VK жазбалары үшін «Сурет» батырмасын таңда. Threads жазбасынан ашық бейне немесе сурет аламын. Spotify мен Suno үшін атауы мен ашу батырмасын көрсетемін.\n"
+        "Сәлем! YouTube, Instagram, TikTok, VK, Spotify, Suno және Threads сілтемелерін қабылдаймын. Суретті жазбаларды автоматты түрде жіберемін. Threads жазбасынан ашық бейне немесе сурет аламын. Spotify мен Suno үшін атауы мен ашу батырмасын көрсетемін.\n"
         "Бейне сапасы 144p мен 4320p аралығында. Қолжетімді сапа бастапқы бейнеге байланысты.\n"
         "«Үздік» ең жоғары сапаны таңдайды. «Дыбыс» MP3 файлын, «Мұқаба» суретті жүктейді.\n"
-        "Жеке чатта өз аудиоңның сипаттамасына бір Spotify немесе Suno сілтемесін жаз. Кейін сол сілтемені жіберсең, файлды қайта аласың. Байланысты өшіру үшін /unlink және сілтемені жібер.\n"
+        "Жеке чатта өз аудио, бейне немесе сурет файлыңның сипаттамасына бір Spotify немесе Suno сілтемесін жаз. Кейін сол сілтемені жіберсең, файлды қайта аласың. Байланысты өшіру үшін /unlink және сілтемені жібер.\n"
         f"Бір хабарламаға {MAX_LINKS_PER_MESSAGE} сілтемеге дейін қабылдаймын.\n"
         f"Осы чаттағы файл шегі — {human_size(TELEGRAM_UPLOAD_THRESHOLD)}.\n"
         + (f"Үлкен файлдар жеке чатыңа жіберіледі ({human_size(TELETHON_LIMIT)} дейін)." if telethon_client
@@ -762,15 +762,25 @@ async def handle_message(message: Message):
     if private and (message.text or "").split(" ", 1)[0] == "/unlink":
         for url in links[:MAX_LINKS_PER_MESSAGE]:
             await personal_audio(DB_PATH, owner, url, remove=True)
-        await safe_send_message(chat, "Көрсетілген сілтемелердің аудиомен байланысы өшірілді.")
+        await safe_send_message(chat, "Көрсетілген сілтемелердің файлмен байланысы өшірілді.")
         return
     if private and len(links) == 1 and music_key(links[0]):
         audio = getattr(message, "audio", None)
         doc = getattr(message, "document", None)
-        if audio or (doc and (doc.mime_type or "").startswith("audio/")):
-            attachment = ("audio", audio.file_id) if audio else ("document", doc.file_id)
+        video = getattr(message, "video", None)
+        photos = getattr(message, "photo", None)
+        attachment = None
+        if audio:
+            attachment = ("audio", audio.file_id)
+        elif video:
+            attachment = ("video", video.file_id)
+        elif photos:
+            attachment = ("photo", photos[-1].file_id)
+        elif doc and (doc.mime_type or "").startswith(("audio/", "video/", "image/")):
+            attachment = ("document", doc.file_id)
+        if attachment:
             await personal_audio(DB_PATH, owner, links[0], attachment)
-            await safe_send_message(chat, "Аудио сақталды. Қайта алу үшін осы сілтемені жібер.")
+            await safe_send_message(chat, "Файл сақталды. Қайта алу үшін осы сілтемені жібер.")
             return
 
     async def process_link(url):
@@ -778,15 +788,31 @@ async def handle_message(message: Message):
             saved = await personal_audio(DB_PATH, owner, url)
             if saved:
                 kind, file_id = saved
-                method = bot.send_audio if kind == "audio" else bot.send_document
+                method = getattr(bot, "send_" + kind)
                 try:
                     await method(chat_id=chat, **{kind: file_id})
                     return
                 except TelegramBadRequest:
-                    await safe_send_message(chat, "Сақталған файл ашылмады. Аудионы қайта жібер.")
+                    await safe_send_message(chat, "Сақталған файл ашылмады. Файлды қайта жібер.")
                     return
         async with platform_slots:
-            if await handle_platform(bot, safe_send_message, chat, url):
+            if post_candidate(url):
+                try:
+                    if await send_post_image(bot, chat, url):
+                        return
+                except TelegramNetworkError:
+                    await safe_send_message(chat, "Суреттің жеткенін Telegram растамады.")
+                    return
+                except Exception:
+                    logger.warning("Жазбаны автоматты анықтау сәтсіз", exc_info=True)
+
+            def actions(video, cover):
+                token = uuid.uuid4().hex
+                PENDING_JOBS[token] = (chat, owner, video, cover)
+                asyncio.get_running_loop().call_later(900, PENDING_JOBS.pop, token, None)
+                return token
+
+            if await handle_platform(bot, safe_send_message, chat, url, actions):
                 return
         key = uuid.uuid4().hex
         async with pending_jobs_lock:
@@ -815,6 +841,11 @@ async def process_quality(callback: CallbackQuery):
             error = "Таңдау мерзімі аяқталды немесе сұрау өңделді."
         elif job[:2] != (str(message.chat.id), callback.from_user.id):
             error = "Сапаны сілтемені жіберген адам ғана таңдай алады."
+        elif len(job) == 4:
+            if choice not in ("audio", "cover") or (choice == "cover" and not job[3]):
+                error = "Мұндай таңдау жоқ."
+            else:
+                chat, owner, url, cover = job
         elif choice not in QUALITY_OPTIONS + ["cancel", "photo"]:
             error = "Мұндай сапа жоқ."
         else:
@@ -828,6 +859,15 @@ async def process_quality(callback: CallbackQuery):
         except (TelegramBadRequest, TelegramNetworkError):
             logger.debug("Батырма жауабы жетпеді")
 
+    if len(job) == 4:
+        await acknowledge()
+        if choice == "cover":
+            await bot.send_photo(chat_id=chat, photo=cover)
+            return
+        progress = await safe_send_message(chat, "Дыбыс дайындалып жатыр…")
+        if progress:
+            await download_and_send(chat, progress.message_id, url, "audio", user_id=owner)
+        return
     if choice == "cancel":
         await asyncio.gather(acknowledge(), safe_edit_message(
             chat, message.message_id, "Сұрау тоқтатылды.", reply_markup=None))
