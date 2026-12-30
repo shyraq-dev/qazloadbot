@@ -4,6 +4,7 @@ QazLoad Bot
 """
 
 import asyncio
+import threading
 import logging
 import os
 import shutil
@@ -21,6 +22,7 @@ from dotenv import load_dotenv
 
 import aiosqlite
 from yt_dlp import YoutubeDL, DownloadError
+from yt_dlp.utils import DownloadCancelled
 from aiogram import Bot, Dispatcher, Router
 from aiogram.types import Message, CallbackQuery, FSInputFile, ErrorEvent
 from aiogram.filters import Command
@@ -323,10 +325,39 @@ def build_ydl_opts(outtmpl: str, choice: str, cookies: Optional[str], progress_h
     return {**common, "format": "best", "merge_output_format": "mp4"}
 
 async def run_ydl_in_thread(opts: dict, url: str):
+    stop = threading.Event()
+
+    def check_stop(_):
+        if stop.is_set():
+            raise DownloadCancelled()
+
+    options = dict(opts)
+    for name in ("progress_hooks", "postprocessor_hooks"):
+        options[name] = [check_stop, *opts.get(name, [])]
+
     def _run():
-        with YoutubeDL(opts) as ydl:
+        check_stop(None)
+        with YoutubeDL(options) as ydl:
             return ydl.extract_info(url, download=True)
-    return await asyncio.to_thread(_run)
+
+    # Executor futures survive asyncio.run cancelling all tasks at shutdown.
+    worker = asyncio.get_running_loop().run_in_executor(None, _run)
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        stop.set()
+        # Keep the temporary directory alive until the last write finishes.
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not worker.cancelled():
+            worker.exception()  # Retrieve a concurrent error without masking cancellation.
+        raise
+
 
 # ---------- Telethon ----------
 async def init_telethon():
