@@ -6,7 +6,8 @@ from threads_post import btch_media, combine, score, allowed, canonical
 from pathlib import Path
 import tempfile
 from yarl import URL
-from aiogram.types import FSInputFile
+from aiogram.types import FSInputFile, InputMediaPhoto
+from threads_post import EmbedAlbum
 from threads_post import PostParser, content, code
 from aiogram.types import BufferedInputFile
 from spotify_info import track_info
@@ -75,6 +76,15 @@ async def metadata(name, url):
                 res.raise_for_status()
                 if res.content_type != "text/html":
                     break
+                if name == "Threads" and urlsplit(url).path.endswith("/embed"):
+                    album = EmbedAlbum()
+                    raw = bytearray()
+                    async for chunk in res.content.iter_chunked(32768):
+                        raw.extend(chunk)
+                        if len(raw) > 2_000_000:
+                            break
+                    album.feed(raw.decode("utf-8", "replace"))
+                    return {"_album": album.items, "_path": urlsplit(url).path}
                 parser = Tags()
                 post = PostParser(urlsplit(url).path) if name == "Threads" else None
                 received = 0
@@ -88,7 +98,7 @@ async def metadata(name, url):
                     if received > (8_000_000 if post else 2_000_000):
                         break
                 if post:
-                    parser.values.update(_media=post.media, _text=post.text)
+                    parser.values.update(_media=post.media, _text=post.text, _public_html=True)
                 return {"_images": parser.images, **parser.values, "_path": urlsplit(url).path}
     return {}
 
@@ -150,8 +160,10 @@ async def handle_platform(bot, send, chat, url, actions=None, transfer=None):
                     await send(chat, html.escape(body[start:start+2000]), disable_web_page_preview=True)
             logging.info("Threads: text=%d video=%d photo=%d btch=%s", len(body),
                          sum(i[0] == "video" for i in items), sum(i[0] == "photo" for i in items),
-                         extra[0] if extra else "none")
+                         "album" if isinstance(extra, list) else extra[0] if extra else "none")
             failed = 0
+            if (tags.get("_album") or tags.get("_public_html")) and len(items) >= 2 and all(i[0] == "photo" for i in items):
+                items, failed = await send_photo_album(bot, chat, items)
             for kind, src, cover in items:
                 controls = InlineKeyboardBuilder()
                 controls.button(text="Threads арқылы ашу", url=url)
@@ -182,7 +194,7 @@ async def handle_platform(bot, send, chat, url, actions=None, transfer=None):
                     failed += 1
             if failed:
                 await send(chat, f"{failed} файлдың жіберілгені расталмады.", reply_markup=markup)
-            if body or items:
+            if body or items or tags.get("_album"):
                 return True
     except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError, OSError):
         logging.info("%s сілтемесін толық өңдеу мүмкін болмады", name)
@@ -380,6 +392,17 @@ async def threads_page(url):
             poster = media[0][1]
         if score(items)[0] or len(items) > 1:
             break
+    if found.get("_path") and found.get("_public_html") and len(items) <= 1:
+        target = canonical("https://www.threads.com" + found["_path"])
+        if target:
+            try:
+                embedded = await metadata("Threads", target + "/embed")
+                album = embedded.get("_album", [])
+                if len(album) > 1 and code(embedded.get("_path", "")) == code(found["_path"]):
+                    found["_album"] = True
+                    items = album
+            except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                logging.info("Threads embed: %s", type(exc).__name__)
     if poster and len(items) == 1 and items[0][0] == "video" and not items[0][2]:
         items = [("video", items[0][1], poster)]
     return {**found, "_text": body, "_media": items}
@@ -401,3 +424,21 @@ async def resolve_share(url):
     except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
         logging.warning("Threads share: %s", type(exc).__name__)
     return None
+
+async def send_photo_album(bot, chat, items):
+    pending = list(items)
+    failed = 0
+    while len(pending) > 1:
+        count = 9 if len(pending) == 11 else min(10, len(pending))
+        batch = pending[:count]
+        try:
+            await bot.send_media_group(chat_id=chat, request_timeout=180,
+                                       media=[InputMediaPhoto(media=src) for _, src, _ in batch])
+        except TelegramBadRequest:
+            # A rejected group has not been delivered. Retry each remaining photo.
+            return pending, failed
+        except TelegramAPIError:
+            # A timeout may follow successful delivery. Avoid duplicates.
+            failed += len(batch)
+        del pending[:count]
+    return pending, failed

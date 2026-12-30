@@ -12,5 +12,18 @@ threads(url).then(({status, result}) => {
   const find = kind => entries.map(e => link(e[kind]) || link(e[kind+'_url']) ||
     link(e[kind+'s']) || (e.type === kind ? link(e) : undefined)).find(Boolean);
   const video = find('video'), image = find('image');
-  console.log(JSON.stringify({type: video ? 'video' : result.type || 'image', image, video}));
+  const album = [];
+  for (const e of [result,result.data,result.result].filter(Boolean)) {
+    const list = [e, e.carousel_media, e.media, e.items, e.images, e.videos].find(a => Array.isArray(a) && a.length > 1);
+    if (!list) continue;
+    for (const entry of list) {
+      if (!entry) continue;
+      const movie = link(entry.video || entry.video_url) ||
+        ((list === e.videos || entry.type === 'video' || /\.mp4(\?|$)/i.test(link(entry) || '')) ? link(entry) : undefined);
+      const photo = link(entry.image || entry.image_url || entry.thumbnail) || (!movie ? link(entry) : undefined);
+      if (photo || movie) album.push({image:photo,video:movie});
+    }
+    break;
+  }
+  console.log(JSON.stringify({album, type: video ? 'video' : result.type || 'image', image, video}));
 }).catch(() => process.exit(1));
