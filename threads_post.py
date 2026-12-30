@@ -31,6 +31,8 @@ def extract(post):
         images = item.get("image_versions2") or {}
         photo = best(images.get("candidates")) if isinstance(images, dict) else None
         video = best(item.get("video_versions"))
+        if not video and allowed(item.get("video_url")):
+            video = item["video_url"]
         if video:
             media.append(("video", video, photo))
         elif photo and item.get("media_type") != 2:
@@ -72,20 +74,25 @@ class PostParser(HTMLParser):
                     except (TypeError, ValueError):
                         continue
                     self.text = max(self.text, text, key=len)
-                    if len(media) > len(self.media):
+                    if score(media) > score(self.media):
                         self.media = media
                 stack.extend(node.values())
 
 
+def score(items):
+    return (any(i[0] == "video" for i in items), len(items))
+
+
 def content(tags):
     text = (tags.get("_text") or tags.get("og:description") or tags.get("twitter:description") or "").strip()
-    if tags.get("_media"):
-        return text, tags["_media"]
+    media = tags.get("_media") or []
     images = [i for i in (tags.get("_images") or [tags.get("og:image") or tags.get("twitter:image")]) if allowed(i)]
     video = next((tags[k] for k in ("og:video:secure_url", "og:video:url", "og:video")
                   if allowed(tags.get(k))), None)
-    if video:
+    if video and not score(media)[0] and len(media) <= 1:
         return text, [("video", video, images[0] if images else None)]
+    if media:
+        return text, media
     return text, [("photo", i, None) for i in dict.fromkeys(images)]
 
 
@@ -137,6 +144,8 @@ def combine(page, extra):
     if not extra:
         return page
     body, media = content(page)
+    if len(media) > 1 and extra[0] == "video" and not score(media)[0]:
+        return {**page, "_media": [extra] + [i for i in media if i[1] != extra[2]][:19]}
     if len(media) > 1 or (media and media[0][0] == "video" and extra[0] == "photo"):
         return page
     if extra[0] == "video" and not extra[2] and media:
