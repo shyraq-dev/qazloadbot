@@ -55,7 +55,7 @@ class Tags(HTMLParser):
 
 
 async def metadata(name, url):
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12), trust_env=name == "Threads") as session:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12), trust_env=name in ("Threads", "Spotify")) as session:
         for _ in range(4):
             if (platform(url) or photo_source(url)) != name:
                 break
@@ -217,7 +217,7 @@ def music_key(url):
     return name + ":" + urlsplit(url).hostname + path
 
 
-async def personal_audio(db_path, user, url, attachment=None, remove=False):
+async def personal_audio(db_path, user, url, attachment=None, remove=False, many=False):
     """Store only Telegram file identifiers, scoped to the private chat owner."""
     import aiosqlite
     key = music_key(url)
@@ -226,15 +226,25 @@ async def personal_audio(db_path, user, url, attachment=None, remove=False):
     async with aiosqlite.connect(db_path) as db:
         await db.execute("""CREATE TABLE IF NOT EXISTS personal_audio (
             owner INTEGER, link TEXT, kind TEXT, file_id TEXT, PRIMARY KEY(owner, link))""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS private_media (
+            owner INTEGER, link TEXT, kind TEXT, value TEXT, PRIMARY KEY(owner, link, kind))""")
+        pair = (user, key)
         if remove:
-            await db.execute("DELETE FROM personal_audio WHERE owner=? AND link=?", (user, key))
+            await db.execute("DELETE FROM personal_audio WHERE owner=? AND link=?", pair)
+            await db.execute("DELETE FROM private_media WHERE owner=? AND link=?", pair)
         elif attachment:
-            await db.execute("INSERT OR REPLACE INTO personal_audio VALUES (?,?,?,?)",
-                             (user, key, *attachment))
+            await db.execute("""INSERT OR IGNORE INTO private_media
+                SELECT owner,link,kind,file_id FROM personal_audio WHERE owner=? AND link=?""", pair)
+            await db.execute("DELETE FROM personal_audio WHERE owner=? AND link=?", pair)
+            await db.execute("INSERT OR REPLACE INTO private_media VALUES (?,?,?,?)", (*pair, *attachment))
         else:
-            async with db.execute("SELECT kind,file_id FROM personal_audio WHERE owner=? AND link=?",
-                                  (user, key)) as cursor:
-                return await cursor.fetchone()
+            async with db.execute("SELECT kind,value FROM private_media WHERE owner=? AND link=? ORDER BY rowid DESC",
+                                  pair) as cursor:
+                rows = await cursor.fetchall()
+            if not rows:
+                async with db.execute("SELECT kind,file_id FROM personal_audio WHERE owner=? AND link=?", pair) as cursor:
+                    rows = await cursor.fetchall()
+            return rows if many else (rows[0] if rows else None)
         await db.commit()
 
 
