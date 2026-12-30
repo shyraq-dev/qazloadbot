@@ -140,6 +140,18 @@ async def btch_media(url):
             item = json.loads(out.splitlines()[-1])
             if not isinstance(item, dict):
                 return None
+            album = []
+            seen = set()
+            for part in item.get("album") or []:
+                if not isinstance(part, dict):
+                    continue
+                pic = part.get("image") if allowed(part.get("image")) else None
+                clip = part.get("video") if allowed(part.get("video")) else None
+                if (clip or pic) and (clip or pic) not in seen:
+                    seen.add(clip or pic)
+                    album.append(("video", clip, pic) if clip else ("photo", pic, None))
+            if len(album) > 1:
+                return album
             image = item.get("image") if allowed(item.get("image")) else None
             if allowed(item.get("video")):
                 return ("video", item["video"], image)
@@ -158,8 +170,16 @@ def combine(page, extra):
     if not extra:
         return page
     body, media = content(page)
+    if isinstance(extra, list):
+        if (len(extra), score(extra)[0]) > (len(media), score(media)[0]):
+            return {**page, "_media": extra, "_album": True}
+        return page
     if len(media) > 1 and extra[0] == "video" and not score(media)[0]:
-        return {**page, "_media": [extra] + [i for i in media if i[1] != extra[2]][:19]}
+        if extra[2]:
+            for index, item in enumerate(media):
+                if urlsplit(item[1]).path == urlsplit(extra[2]).path:
+                    return {**page, "_media": media[:index] + [extra] + media[index+1:]}
+        return {**page, "_media": [extra] + media}
     if len(media) == 1 and media[0][0] == "video" and not media[0][2] and extra[0] == "photo":
         return {**page, "_media": [("video", media[0][1], extra[1])]}
     if len(media) > 1 or (media and media[0][0] == "video" and extra[0] == "photo"):
@@ -170,3 +190,31 @@ def combine(page, extra):
     if extra[0] == "photo" and media:
         return page
     return {**page, "_text": body, "_media": [extra], "_fallback": media}
+
+
+class EmbedAlbum(HTMLParser):
+    """Only the post's scrolling media container, never the author's avatar."""
+    def __init__(self):
+        super().__init__()
+        self.depth = 0
+        self.items = []
+        self.seen = set()
+
+    def handle_starttag(self, tag, attrs):
+        data = dict(attrs)
+        if tag == "div" and (self.depth or "MediaScrollContainer" in
+                             (data.get("class") or "").split()):
+            self.depth += 1
+        if not self.depth or tag not in ("img", "video", "source"):
+            return
+        src = data.get("src")
+        if not allowed(src) or src in self.seen:
+            return
+        self.seen.add(src)
+        poster = data.get("poster")
+        self.items.append(("photo" if tag == "img" else "video", src,
+                           poster if allowed(poster) else None))
+
+    def handle_endtag(self, tag):
+        if tag == "div" and self.depth:
+            self.depth -= 1
