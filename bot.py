@@ -22,6 +22,7 @@ from typing import Optional, Dict, List
 from enum import Enum
 
 from platforms import handle_platform, personal_audio, music_key
+from spotify_media import convert_reply, episode_url, podcast
 from dotenv import load_dotenv
 
 import aiosqlite
@@ -756,6 +757,9 @@ async def cmd_start(message: Message):
         "Бейне сапасы 144p мен 4320p аралығында. Қолжетімді сапа бастапқы бейнеге байланысты.\n"
         "«Үздік» ең жоғары сапаны таңдайды. «Дыбыс» MP3 файлын, «Мұқаба» суретті жүктейді.\n"
         "Жеке чатта өз аудио, бейне немесе сурет файлыңның сипаттамасына бір Spotify немесе Suno сілтемесін жаз. Кейін сол сілтемені жіберсең, файлды қайта аласың. Байланысты өшіру үшін /unlink және сілтемені жібер.\n"
+        "Жеке чатта өз файлыңа жауап беріп, /mp3 немесе /canvas деп жаз. "
+        "/lyrics және сілтемеден кейін жаңа жолға ән мәтінін жаз. "
+        "/podcast және Spotify эпизодының сілтемесі арқылы ашық каталогтан ізде.\n"
         f"Бір хабарламаға {MAX_LINKS_PER_MESSAGE} сілтемеге дейін қабылдаймын.\n"
         f"Осы чаттағы файл шегі — {human_size(TELEGRAM_UPLOAD_THRESHOLD)}.\n"
         + (f"Үлкен файлдар жеке чатыңа жіберіледі ({human_size(TELETHON_LIMIT)} дейін)." if telethon_client
@@ -771,8 +775,21 @@ async def handle_message(message: Message):
     if not message.from_user or message.sender_chat:
         return
     chat = str(message.chat.id)
+    command = (message.text or "").split(" ", 1)[0].split("@")[0]
+    if getattr(message.chat, "type", None) == "private" and command in ("/mp3", "/canvas"):
+        async with download_semaphore:
+            await convert_reply(bot, safe_send_message, message, command == "/canvas")
+        return
     links = find_links(message.text or message.caption or "")
     if not links:
+        if command == "/podcast" and message.chat.type == "private":
+            title = message.text.partition(" ")[2].strip()
+            if not title:
+                await safe_send_message(chat, "/podcast пәрменінен кейін эпизод атауын немесе сілтемесін жібер.")
+                return
+            async with platform_slots:
+                await podcast(bot, safe_send_message, chat, title=title)
+            return
         if message.chat.type == "private":
             await safe_send_message(chat, "Бейненің сілтемесін жібер.")
         return
@@ -786,18 +803,36 @@ async def handle_message(message: Message):
         await safe_send_message(chat, "Көрсетілген сілтемелердің файлмен байланысы өшірілді.")
         return
     if private and len(links) == 1 and music_key(links[0]):
+        if command == "/podcast":
+            if episode_url(links[0]):
+                async with platform_slots:
+                    await podcast(bot, safe_send_message, chat, links[0])
+            else:
+                await safe_send_message(chat, "Spotify эпизодының толық сілтемесін жібер.")
+            return
+        if command == "/lyrics":
+            words = message.text.partition("\n")[2].strip()
+            if not words:
+                await safe_send_message(chat, "Бірінші жолға /lyrics және сілтемені, келесі жолға мәтінді жаз.")
+                return
+            await personal_audio(DB_PATH, owner, links[0], ("lyrics", words))
+            await safe_send_message(chat, "Мәтін сақталды.")
+            return
         audio = getattr(message, "audio", None)
         doc = getattr(message, "document", None)
         video = getattr(message, "video", None)
         photos = getattr(message, "photo", None)
         attachment = None
-        if audio:
+        if getattr(message, "animation", None):
+            attachment = ("animation", message.animation.file_id)
+        elif audio:
             attachment = ("audio", audio.file_id)
         elif video:
             attachment = ("video", video.file_id)
         elif photos:
             attachment = ("photo", photos[-1].file_id)
-        elif doc and (doc.mime_type or "").startswith(("audio/", "video/", "image/")):
+        elif doc and ((doc.mime_type or "").startswith(("audio/", "video/", "image/"))
+                      or (doc.file_name or "").lower().endswith((".m4b", ".lrc"))):
             attachment = ("document", doc.file_id)
         if attachment:
             await personal_audio(DB_PATH, owner, links[0], attachment)
@@ -843,16 +878,18 @@ async def handle_message(message: Message):
                         pass
             url = pin
         if private and music_key(url):
-            saved = await personal_audio(DB_PATH, owner, url)
-            if saved:
-                kind, file_id = saved
+            saved = await personal_audio(DB_PATH, owner, url, many=True)
+            for kind, file_id in saved:
+                if kind == "lyrics":
+                    await safe_send_message(chat, html.escape(file_id))
+                    continue
                 method = getattr(bot, "send_" + kind)
                 try:
                     await method(chat_id=chat, **{kind: file_id})
-                    return
                 except TelegramBadRequest:
                     await safe_send_message(chat, "Сақталған файл ашылмады. Файлды қайта жібер.")
-                    return
+            if saved:
+                return
         async with platform_slots:
             if post_candidate(url):
                 try:
