@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Optional, Dict, List
 from enum import Enum
 
+from audio_import import file_link, import_zip
 from platforms import handle_platform, personal_audio, music_key
 from dotenv import load_dotenv
 
@@ -753,15 +754,14 @@ async def handle_message(message: Message):
     if not links and getattr(message.chat, "type", None) == "private" and not (message.text or message.caption):
         audio = getattr(message, "audio", None)
         item = audio or getattr(message, "document", None)
-        match = re.fullmatch(
-            r"(?:.+ - )?(suno-s|suno-song|spotify-track)-([A-Za-z0-9_-]{1,80})"
-            r"(?: \(\d+\))?\.(?:mp3|m4a|ogg|flac|wav)",
-            getattr(item, "file_name", "") or "",
-        )
-        if match and (audio or (getattr(item, "mime_type", "") or "").startswith("audio/")):
-            prefix = {"suno-s": "https://suno.com/s/", "suno-song": "https://suno.com/song/",
-                      "spotify-track": "https://open.spotify.com/track/"}[match[1]]
-            links = [prefix + match[2]]
+        name = getattr(item, "file_name", "") or ""
+        if name.lower().endswith(".zip") and int(chat) == message.from_user.id:
+            result = await import_zip(bot, DB_PATH, message.from_user.id, item, TELEGRAM_UPLOAD_THRESHOLD)
+            await safe_send_message(chat, result)
+            return
+        url = file_link(name)
+        if url and (audio or (getattr(item, "mime_type", "") or "").startswith("audio/")):
+            links = [url]
     if not links:
         if message.chat.type == "private":
             await safe_send_message(chat, "Бейненің сілтемесін жібер.")
