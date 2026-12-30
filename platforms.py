@@ -1,5 +1,6 @@
 """Public post media and music metadata only."""
 import codecs
+from spotify_info import track_info
 import html
 import logging
 from html.parser import HTMLParser
@@ -50,6 +51,9 @@ async def metadata(name, url):
                 break
             url = "https:" + url[url.index(":") + 1:]
             if name == "Spotify" and urlsplit(url).hostname == "open.spotify.com":
+                info = await track_info(url)
+                if info:
+                    return info
                 async with session.get("https://open.spotify.com/oembed",
                                        params={"url": url}, allow_redirects=False) as res:
                     res.raise_for_status()
@@ -184,6 +188,7 @@ async def personal_audio(db_path, user, url, attachment=None, remove=False):
 
 
 PHOTO_HOSTS = {
+    "Pinterest": ("pinterest.com", "m.pinterest.com", "pin.it", "api.pinterest.com"),
     "YouTube": ("youtube.com", "m.youtube.com"),
     "Instagram": ("instagram.com", "m.instagram.com"),
     "TikTok": ("tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"),
@@ -210,7 +215,7 @@ def post_candidate(url):
     parts = urlsplit(url)
     return parts.hostname in ("vm.tiktok.com", "vt.tiktok.com") or any(
         token in parts.path for token in {
-            "YouTube": ("/post/",), "Instagram": ("/p/",),
+            "Pinterest": (), "YouTube": ("/post/",), "Instagram": ("/p/",),
             "TikTok": ("/photo/", "/t/"), "VK": ("/photo", "/wall")
         }[name]
     )
