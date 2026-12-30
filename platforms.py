@@ -21,7 +21,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 DOMAINS = {
     "Spotify": ("open.spotify.com", "spotify.link", "spotify.app.link", "spoti.fi", "spotify.com"),
     "Suno": ("suno.com", "suno.ai", "app.suno.ai"),
-    "Threads": ("threads.net", "threads.com"),
+    "Threads": ("threads.net", "threads.com", "m.threads.net", "m.threads.com"),
 }
 
 
@@ -116,7 +116,13 @@ async def handle_platform(bot, send, chat, url, actions=None, transfer=None):
     text = f"<b>{name}</b>"
     try:
         if name == "Threads":
-            page, extra = await asyncio.gather(threads_page(url), btch_media(url))
+            page, extra = await asyncio.gather(threads_page(url), btch_media(url), return_exceptions=True)
+            if isinstance(page, BaseException):
+                logging.warning("Threads page failed: %s", type(page).__name__)
+                page = {}
+            if isinstance(extra, BaseException):
+                logging.warning("Threads provider failed: %s", type(extra).__name__)
+                extra = None
             tags = combine(page, extra)
         else:
             tags = await metadata(name, url)
@@ -148,7 +154,7 @@ async def handle_platform(bot, send, chat, url, actions=None, transfer=None):
                         controls.button(text="Мұқаба", callback_data=f"{key}|cover")
                 try:
                     await deliver_thread(bot, chat, kind, src, controls.adjust(1, 2).as_markup(), transfer)
-                except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError) as exc:
+                except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError, OSError) as exc:
                     logging.warning("Threads %s: %s", kind, type(exc).__name__)
                     backup = tags.get("_fallback")
                     if backup and backup[0][0] == kind and backup[0][1] != src and isinstance(
@@ -156,14 +162,21 @@ async def handle_platform(bot, send, chat, url, actions=None, transfer=None):
                         try:
                             await deliver_thread(bot, chat, kind, backup[0][1], controls.adjust(1, 2).as_markup(), transfer)
                             continue
-                        except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError):
+                        except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError, OSError):
+                            pass
+                    if kind == "video" and cover:
+                        try:
+                            await deliver_thread(bot, chat, "photo", cover, markup)
+                            await send(chat, "Бейне жіберілмеді. Тек мұқабасы қолжетімді.")
+                            continue
+                        except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError, OSError):
                             pass
                     failed += 1
             if failed:
                 await send(chat, f"{failed} файлдың жіберілгені расталмады.", reply_markup=markup)
             if body or items:
                 return True
-    except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError):
+    except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError, OSError):
         logging.info("%s сілтемесін толық өңдеу мүмкін болмады", name)
     text += "\n" + {
         "Threads": "Ашық жазбаның мәтіні мен медиасы алынбады. Жазбаны батырма арқылы аш.",
@@ -284,7 +297,8 @@ async def deliver_thread(bot, chat, kind, src, markup, transfer=None):
             await fetch_video(src, path, limit)
             size = path.stat().st_size
             if transfer and size > transfer[1]:
-                await transfer[2](path, size)
+                if not await transfer[2](path, size):
+                    raise ValueError("Threads large delivery failed")
                 return
             file = FSInputFile(path, chunk_size=262144)
             try:
@@ -338,20 +352,26 @@ async def fetch_video(src, path, limit):
 async def threads_page(url):
     parts = urlsplit(url)
     other = "www.threads.com" if parts.hostname.endswith(".net") else "www.threads.net"
-    body, items = "", []
+    found = {}
+    body, items, poster = "", [], None
     for candidate in (url, "https://" + other + parts.path):
         try:
             page = await metadata("Threads", candidate)
-        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-            logging.info("Threads page: %s", type(exc).__name__)
+            path = page.get("_path", parts.path)
+            if not code(path) or ("/post/" in parts.path and code(path) != code(parts.path)):
+                continue
+            text, media = content(page)
+        except Exception as exc:
+            logging.warning("Threads page: %s", type(exc).__name__)
             continue
-        path = page.get("_path", parts.path)
-        if not code(path) or ("/post/" in parts.path and code(path) != code(parts.path)):
-            continue
-        text, media = content(page)
-        body = body or text
-        if score(media) > score(items):
+        if not found or score(media) > score(items):
+            found = dict(page, _path=path)
             items = media
+        body = body or text
+        if media and media[0][0] == "photo":
+            poster = media[0][1]
         if score(items)[0] or len(items) > 1:
             break
-    return {"_text": body, "_media": items}
+    if poster and len(items) == 1 and items[0][0] == "video" and not items[0][2]:
+        items = [("video", items[0][1], poster)]
+    return {**found, "_text": body, "_media": items}
