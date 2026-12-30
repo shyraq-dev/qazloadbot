@@ -125,3 +125,35 @@ class Threads(unittest.IsolatedAsyncioTestCase):
             client.send_photo.assert_not_awaited()
             client.send_document.assert_not_awaited()
             self.assertEqual(send.call_args.args[1], "Жазба")
+
+    async def test_seven_images_no_avatar(self):
+        from threads_post import EmbedAlbum
+        parser = EmbedAlbum()
+        links = [IMAGE + str(n) for n in range(7)]
+        parser.feed('<div class="AvatarContainer"><img src="'+IMAGE+'"></div>'
+                    '<div class="MediaScrollContainerFull MediaScrollContainer">' +
+                    ''.join('<div><img src="'+src+'"></div>' for src in links) + '</div>')
+        client, send = AsyncMock(), AsyncMock()
+        page = {"_public_html":True, "_path":"/@a/post/ABC", "og:image":links[0]}
+        embed = {"_path":"/@a/post/ABC/embed", "_album":parser.items}
+        with patch("platforms.metadata", side_effect=[page, page, embed]), \
+                patch("platforms.btch_media", return_value=("photo", links[0], None)):
+            await handle_platform(client, send, "1", URL)
+        client.send_media_group.assert_awaited_once()
+        self.assertEqual([m.media for m in client.send_media_group.call_args.kwargs["media"]], links)
+        client.send_photo.assert_not_awaited()
+        send.assert_not_awaited()
+
+    async def test_album_batches(self):
+        from platforms import send_photo_album
+        client = AsyncMock()
+        photos = [("photo", IMAGE + str(i), None) for i in range(11)]
+        self.assertEqual(await send_photo_album(client, "1", photos), ([], 0))
+        self.assertEqual([len(c.kwargs["media"]) for c in client.send_media_group.await_args_list], [9,2])
+
+    async def test_rejected_album(self):
+        from platforms import send_photo_album
+        client = AsyncMock()
+        client.send_media_group.side_effect = TelegramBadRequest(method=SendPhoto(chat_id=1,photo=IMAGE),message="rejected")
+        photos = [("photo",IMAGE,None), ("photo",IMAGE+"2",None)]
+        self.assertEqual(await send_photo_album(client, "1", photos), (photos, 0))
