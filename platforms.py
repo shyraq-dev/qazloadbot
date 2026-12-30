@@ -1,5 +1,7 @@
 """Public post media and music metadata only."""
+import asyncio
 import codecs
+from threads_post import btch_media, combine
 from threads_post import PostParser, content, code
 from aiogram.types import BufferedInputFile
 from spotify_info import track_info
@@ -110,17 +112,8 @@ async def handle_platform(bot, send, chat, url, actions=None):
     text = f"<b>{name}</b>"
     try:
         if name == "Threads":
-            parts = urlsplit(url)
-            other = "www.threads.com" if parts.hostname.endswith(".net") else "www.threads.net"
-            tags = {}
-            for candidate in (url, "https://" + other + parts.path):
-                try:
-                    page = await metadata(name, candidate)
-                except (aiohttp.ClientError, TimeoutError, ValueError):
-                    continue
-                if code(page.get("_path", parts.path)) and any(content(page)):
-                    tags = page
-                    break
+            page, extra = await asyncio.gather(threads_page(url), btch_media(url))
+            tags = combine(page, extra)
         else:
             tags = await metadata(name, url)
         title = tags.get("og:title") or tags.get("twitter:title")
@@ -155,6 +148,14 @@ async def handle_platform(bot, send, chat, url, actions=None):
                     await deliver_thread(bot, chat, kind, src, controls.adjust(1, 2).as_markup())
                 except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError) as exc:
                     logging.warning("Threads %s: %s", kind, type(exc).__name__)
+                    backup = tags.get("_fallback")
+                    if backup and backup[0][0] == kind and backup[0][1] != src and isinstance(
+                            exc, (TelegramBadRequest, ValueError, aiohttp.ClientResponseError)):
+                        try:
+                            await deliver_thread(bot, chat, kind, backup[0][1], markup)
+                            continue
+                        except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError):
+                            pass
                     failed += 1
             if failed:
                 await send(chat, f"{failed} файлдың жіберілгені расталмады.", reply_markup=markup)
@@ -289,3 +290,18 @@ async def deliver_thread(bot, chat, kind, src, markup):
         await method(**kwargs, **{kind: file})
     except TelegramBadRequest:
         await bot.send_document(**kwargs, document=file)
+
+
+async def threads_page(url):
+    parts = urlsplit(url)
+    other = "www.threads.com" if parts.hostname.endswith(".net") else "www.threads.net"
+    tags = {}
+    for candidate in (url, "https://" + other + parts.path):
+        try:
+            page = await metadata("Threads", candidate)
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            continue
+        if code(page.get("_path", parts.path)) and any(content(page)):
+            tags = page
+            break
+    return tags
