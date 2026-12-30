@@ -873,7 +873,8 @@ async def handle_message(message: Message):
             async def send_large(path, size):
                 status = await safe_send_message(chat, "Threads бейнесі жіберіліп жатыр…")
                 if status:
-                    await send_via_telethon(chat, status.message_id, path, size, owner)
+                    return await send_via_telethon(chat, status.message_id, path, size, owner)
+                return False
 
             transfer = (TELETHON_LIMIT if telethon_client else TELEGRAM_UPLOAD_THRESHOLD,
                         TELEGRAM_UPLOAD_THRESHOLD, send_large)
