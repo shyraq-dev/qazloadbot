@@ -755,7 +755,7 @@ async def cmd_start(message: Message):
         "Сәлем! YouTube, Instagram, TikTok, VK, Spotify, Suno, Pinterest, Google Drive және Threads сілтемелерін қабылдаймын. Суретті жазбаларды автоматты түрде жіберемін. Threads жазбасынан ашық бейне немесе сурет аламын. Spotify мен Suno үшін атауы мен ашу батырмасын көрсетемін.\n"
         "Бейне сапасы 144p мен 4320p аралығында. Қолжетімді сапа бастапқы бейнеге байланысты.\n"
         "«Үздік» ең жоғары сапаны таңдайды. «Дыбыс» MP3 файлын, «Мұқаба» суретті жүктейді.\n"
-        "Жеке чатта өз аудио, бейне немесе сурет файлыңның сипаттамасына бір Spotify немесе Suno сілтемесін жаз. Кейін сол сілтемені жіберсең, файлды қайта аласың. Байланысты өшіру үшін /unlink және сілтемені жібер.\n"
+        "Жеке чатта өз аудио, бейне немесе сурет файлыңның сипаттамасына бір Spotify немесе Suno сілтемесін жаз. Кейін сол сілтемені жіберсең, файлды қайта аласың.\n"
         f"Бір хабарламаға {MAX_LINKS_PER_MESSAGE} сілтемеге дейін қабылдаймын.\n"
         f"Осы чаттағы файл шегі — {human_size(TELEGRAM_UPLOAD_THRESHOLD)}.\n"
         + (f"Үлкен файлдар жеке чатыңа жіберіледі ({human_size(TELETHON_LIMIT)} дейін)." if telethon_client
@@ -776,15 +776,12 @@ async def handle_message(message: Message):
         if message.chat.type == "private":
             await safe_send_message(chat, "Бейненің сілтемесін жібер.")
         return
+    if (message.text or "").lstrip().startswith("/"):
+        return
     if len(links) > MAX_LINKS_PER_MESSAGE:
         await safe_send_message(chat, f"Алғашқы {MAX_LINKS_PER_MESSAGE} сілтемені ғана өңдеймін.")
     private = getattr(message.chat, "type", None) == "private"
     owner = message.from_user.id
-    if private and (message.text or "").split(" ", 1)[0] == "/unlink":
-        for url in links[:MAX_LINKS_PER_MESSAGE]:
-            await personal_audio(DB_PATH, owner, url, remove=True)
-        await safe_send_message(chat, "Көрсетілген сілтемелердің файлмен байланысы өшірілді.")
-        return
     if private and len(links) == 1 and music_key(links[0]):
         audio = getattr(message, "audio", None)
         doc = getattr(message, "document", None)
@@ -898,6 +895,11 @@ async def handle_message(message: Message):
             PENDING_JOBS.pop(key, None)
 
 
+    # Initialize the private library before concurrent collection lookups.
+    if private and len(links) > 1:
+        first = next((url for url in links if music_key(url)), None)
+        if first:
+            await personal_audio(DB_PATH, owner, first)
     await asyncio.gather(*(process_link(url) for url in links[:MAX_LINKS_PER_MESSAGE]))
 
 

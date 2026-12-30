@@ -23,9 +23,9 @@ class Transfers(unittest.IsolatedAsyncioTestCase):
                 message.text = url + "?si=123"
                 await bot.handle_message(message)
                 client.send_audio.assert_awaited_with(chat_id="8", audio="stored")
-                message.text = "/unlink " + url
+                message.text = "/unknown " + url
                 await bot.handle_message(message)
-                self.assertIsNone(await personal_audio(bot.DB_PATH, 8, url))
+                self.assertEqual(await personal_audio(bot.DB_PATH, 8, url), ("audio", "stored"))
 
     async def test_parallel(self):
         active = 0

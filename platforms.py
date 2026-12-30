@@ -55,6 +55,39 @@ class Tags(HTMLParser):
                     self.images.append(data["content"])
 
 
+def valid_cover(url):
+    parts = urlsplit(url)
+    return (parts.scheme == "https" and parts.netloc.lower().endswith(
+        (".scdn.co", ".spotifycdn.com", ".suno.ai", ".suno.com")))
+
+
+async def download_cover(url, name):
+    async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=20)) as session:
+        for _ in range(4):
+            if not valid_cover(url):
+                break
+            async with session.get(URL(url, encoded=True), allow_redirects=False) as res:
+                if res.status in (301, 302, 303, 307, 308):
+                    url = urljoin(url, res.headers.get("Location", ""))
+                    continue
+                res.raise_for_status()
+                data = bytearray()
+                async for chunk in res.content.iter_chunked(65536):
+                    data.extend(chunk)
+                    if len(data) > 10 * 1024**2:
+                        raise ValueError("Cover too large")
+                if data.startswith(b"\xff\xd8\xff"):
+                    ext = "jpg"
+                elif data.startswith(b"\x89PNG\r\n\x1a\n"):
+                    ext = "png"
+                elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+                    ext = "webp"
+                else:
+                    raise ValueError("Invalid image")
+                return BufferedInputFile(bytes(data), f"{name}-cover.{ext}")
+    raise ValueError("Invalid cover redirect")
+
+
 async def metadata(name, url):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12), trust_env=name in ("Threads", "Spotify", "Suno")) as session:
         for _ in range(4):
@@ -68,11 +101,15 @@ async def metadata(name, url):
                 info = await embed(session, url)
                 if info:
                     return info
-                async with session.get("https://open.spotify.com/oembed",
-                                       params={"url": url}, allow_redirects=False) as res:
-                    res.raise_for_status()
-                    obj = await res.json()
-                    return {"og:title": obj.get("title") or "", "og:image": obj.get("thumbnail_url") or ""}
+                try:
+                    async with session.get("https://open.spotify.com/oembed",
+                                           params={"url": url}, allow_redirects=False) as res:
+                        res.raise_for_status()
+                        obj = await res.json()
+                        if obj.get("thumbnail_url"):
+                            return {"og:title": obj.get("title") or "", "og:image": obj["thumbnail_url"]}
+                except (aiohttp.ClientError, ValueError, TimeoutError):
+                    pass  # Try public page metadata below.
             async with session.get(url, allow_redirects=False) as res:
                 if res.status in (301, 302, 303, 307, 308):
                     url = urljoin(url, res.headers.get("Location", ""))
@@ -153,17 +190,23 @@ async def handle_platform(bot, send, chat, url, actions=None, transfer=None, lib
             text += "\n" + html.escape(title[:300])
         if name in ("Spotify", "Suno"):
             cover = tags.get("og:image") or tags.get("twitter:image") or ""
-            host = urlsplit(cover).netloc.lower()
             tracks = tags.get("_tracks") or []
             if tracks:
                 text += f"\nКөрсетілген шығарма саны — {len(tracks)}"
             posted = False
-            if cover.startswith("https://") and host.endswith((".scdn.co", ".spotifycdn.com", ".suno.ai", ".suno.com")):
+            if valid_cover(cover):
                 try:
-                    await bot.send_photo(chat_id=chat, photo=cover, caption=text, reply_markup=markup)
+                    file = await download_cover(cover, name)
+                    await bot.send_document(chat_id=chat, document=file, caption=text,
+                                            reply_markup=markup, request_timeout=120)
                     posted = True
-                except TelegramBadRequest:
-                    logging.info("Мұқаба қабылданбады")
+                except (aiohttp.ClientError, ValueError, TimeoutError, TelegramBadRequest) as exc:
+                    logging.warning("%s cover: %s", name, type(exc).__name__)
+                    try:
+                        await bot.send_photo(chat_id=chat, photo=cover, caption=text, reply_markup=markup)
+                        posted = True
+                    except TelegramBadRequest:
+                        logging.warning("%s cover URL rejected", name)
             if tracks:
                 if not posted:
                     await send(chat, text, reply_markup=markup)

@@ -65,3 +65,19 @@ class SpotifyMedia(unittest.IsolatedAsyncioTestCase):
         page=json.dumps({"props":{"pageProps":{"state":{"data":{"entity":item}}}}})
         result=parse_embed('<script id="__NEXT_DATA__">'+page+'</script>')
         self.assertEqual(result["_tracks"],[(track,"Song","")])
+
+
+class CoverDelivery(unittest.IsolatedAsyncioTestCase):
+    async def test_upload_cover_as_document(self):
+        from platforms import handle_platform, BufferedInputFile
+        for url, cover in [
+            ("https://open.spotify.com/track/abc", "https://i.scdn.co/image/abc"),
+            ("https://suno.com/s/abc", "https://cdn1.suno.ai/abc.jpg"),
+        ]:
+            client = AsyncMock()
+            file = BufferedInputFile(b"image", "cover.jpg")
+            with patch("platforms.metadata", return_value={"og:image": cover}), \
+                    patch("platforms.download_cover", return_value=file):
+                await handle_platform(client, AsyncMock(), 1, url)
+            self.assertIs(client.send_document.await_args.kwargs["document"], file)
+            client.send_photo.assert_not_awaited()
