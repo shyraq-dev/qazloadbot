@@ -57,7 +57,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
 
     async def test_large_file(self):
         with patch.object(bot, "telethon_client", None):
-            self.assertFalse(await bot.send_via_telethon("1", 1, Path("a.mp4"), 100000000, 9))
+            self.assertFalse(await bot.send_via_telethon("1", 1, Path("a.mp4"), 100000000))
 
     async def test_database(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(bot, "DB_PATH", tmp + "/test.db"):

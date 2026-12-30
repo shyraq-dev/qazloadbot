@@ -413,36 +413,7 @@ async def close_telethon():
         except Exception as e:
             logger.exception("❌ Telethon тоқтату қатесі: %s", e)
 
-async def check_telethon_user(user_id: int) -> bool:
-    """
-    🧠 КІЛТ ФУНКЦИЯ: Telethon user-ді тани ма?
-
-    Returns:
-        True: Tanymyn, jiberu mumkin ✅
-        False: Tanymaymyn, jibeuge bolmayd ❌
-    """
-    if not telethon_client:
-        return False
-
-    try:
-        # get_entity — "сені танимын ба?" сұрауы
-        entity = await telethon_client.get_entity(user_id)
-        logger.info("✅ Telethon: user %s ТАНЫЛДЫ (entity табылды)", user_id)
-        return True
-    except ValueError:
-        # "Жоқ, танымаймын"
-        logger.warning("❌ Telethon: user %s ТАНЫЛМАДЫ (entity жоқ)", user_id)
-        return False
-    except Exception as e:
-        logger.exception("❌ Telethon get_entity қатесі: %s", e)
-        return False
-
-async def send_file_telethon(user_id: int, file_path: Path, caption: Optional[str] = None):
-    """
-    Telethon арқылы файл жіберу (ҚАРАПАЙЫМ НҰСҚА)
-
-    ШАРТ: check_telethon_user() МІНДЕТТІ шақырылуы керек!
-    """
+async def send_file_telethon(chat_id: int, file_path: Path, caption: Optional[str] = None):
     if not telethon_client:
         raise RuntimeError("Telethon клиенті іске қосылмаған.")
 
@@ -452,7 +423,7 @@ async def send_file_telethon(user_id: int, file_path: Path, caption: Optional[st
         if file_size > 2 * 1024 * 1024 * 1024:
             raise ValueError(f"Файл тым үлкен: {human_size(file_size)} (max 2GB)")
 
-        logger.info("📤 Telethon upload: %s (%s) -> user %s", file_path.name, human_size(file_size), user_id)
+        logger.info("📤 Telethon upload: %s (%s) -> chat %s", file_path.name, human_size(file_size), chat_id)
 
         from telethon.utils import get_attributes
         attributes, mime_type = get_attributes(str(file_path), supports_streaming=True)
@@ -460,7 +431,7 @@ async def send_file_telethon(user_id: int, file_path: Path, caption: Optional[st
         kwargs = {
             "attributes": attributes,
             "mime_type": mime_type,
-            "entity": user_id,  # INT user_id — ең қарапайым
+            "entity": chat_id,
             "file": handle,
             "caption": caption or f"📥 {file_path.name}\n@QazLoadBot",
             "force_document": False,
@@ -469,7 +440,7 @@ async def send_file_telethon(user_id: int, file_path: Path, caption: Optional[st
         }
 
         await telethon_client.send_file(**kwargs)
-        logger.info("✅ Telethon жіберілді: %s -> user %s", file_path.name, user_id)
+        logger.info("✅ Telethon жіберілді: %s -> chat %s", file_path.name, chat_id)
 
     except Exception as e:
         logger.exception("❌ Telethon жіберу қатесі: %s", e)
@@ -581,7 +552,7 @@ async def download_and_send(chat_id: str, status_msg_id: int, url: str, choice: 
             logger.info("Сұрау %s, жүктеу және өңдеу %.2f с (%s)", status_msg_id, time.monotonic() - acquired, human_size(size))
 
             if size > TELEGRAM_UPLOAD_THRESHOLD:
-                sent = await send_via_telethon(chat_id_str, status_msg_id, file_path, size, user_id=user_id)
+                sent = await send_via_telethon(chat_id_str, status_msg_id, file_path, size)
             else:
                 sent = await send_via_bot_api(chat_id_str, status_msg_id, file_path, size, cache_key=key)
             if sent:
@@ -728,22 +699,28 @@ async def send_via_bot_api(chat_id_str: str, status_msg_id: int, file_path: Path
     return bool(sent)
 
 
-async def send_via_telethon(chat_id_str, status_msg_id, file_path, size, user_id=None):
+async def send_via_telethon(chat_id_str, status_msg_id, file_path, size):
     if size > TELETHON_LIMIT:
         msg = f"Файл {human_size(TELETHON_LIMIT)} шегінен асады. Төменірек сапаны таңда."
     elif not telethon_client:
         msg = f"Файл көлемі {human_size(TELEGRAM_UPLOAD_THRESHOLD)} шегінен асты. Төменірек сапаны таңда."
-    elif not user_id or not await check_telethon_user(user_id):
-        msg = "Жеке чат табылмады. Үлкен файл жіберетін тіркелгіге алдымен хабарлама жаз немесе төменірек сапаны таңда."
     else:
-        await safe_edit_message(chat_id_str, status_msg_id, "Файл жеке чатыңа жіберіліп жатыр…")
         try:
-            await send_file_telethon(user_id, file_path)
+            chat_id = int(chat_id_str)
+            if chat_id > 0:
+                # A user session would start a different private conversation.
+                me = await telethon_client.get_me()
+                if not me.bot or me.id != bot.id:
+                    await safe_edit_message(chat_id_str, status_msg_id,
+                        "Бұл файлды осы диалогқа жіберу үшін төменірек сапаны таңда.")
+                    return False
+            await safe_edit_message(chat_id_str, status_msg_id, "Файл осы чатқа жіберіліп жатыр…")
+            await send_file_telethon(chat_id, file_path)
         except Exception:
             logger.exception("Telethon арқылы файл жіберілмеді")
-            msg = "Файлды жеке чатыңа жіберу мүмкін болмады."
+            msg = "Файлды осы чатқа жіберу мүмкін болмады."
         else:
-            await safe_edit_message(chat_id_str, status_msg_id, "✅ Файл жеке чатыңа жіберілді.")
+            await safe_edit_message(chat_id_str, status_msg_id, "✅ Файл осы чатқа жіберілді.")
             return True
     await safe_edit_message(chat_id_str, status_msg_id, msg)
     return False
@@ -758,7 +735,7 @@ async def cmd_start(message: Message):
         "Жеке чатта өз аудио, бейне немесе сурет файлыңның сипаттамасына бір Spotify немесе Suno сілтемесін жаз. Кейін сол сілтемені жіберсең, файлды қайта аласың.\n"
         f"Бір хабарламаға {MAX_LINKS_PER_MESSAGE} сілтемеге дейін қабылдаймын.\n"
         f"Осы чаттағы файл шегі — {human_size(TELEGRAM_UPLOAD_THRESHOLD)}.\n"
-        + (f"Үлкен файлдар жеке чатыңа жіберіледі ({human_size(TELETHON_LIMIT)} дейін)." if telethon_client
+        + (f"Үлкен файлдар осы чатқа жіберіледі ({human_size(TELETHON_LIMIT)} дейін)." if telethon_client
            else "Үлкен файлдарды жіберу өшірулі. " + telethon_reason)
     ))
 
@@ -828,7 +805,7 @@ async def handle_message(message: Message):
                         return
                     size = path.stat().st_size
                     if size > TELEGRAM_UPLOAD_THRESHOLD:
-                        await send_via_telethon(chat, status.message_id, path, size, owner)
+                        await send_via_telethon(chat, status.message_id, path, size)
                     else:
                         await send_via_bot_api(chat, status.message_id, path, size)
             return
@@ -875,7 +852,7 @@ async def handle_message(message: Message):
             async def send_large(path, size):
                 status = await safe_send_message(chat, "Threads бейнесі жіберіліп жатыр…")
                 if status:
-                    return await send_via_telethon(chat, status.message_id, path, size, owner)
+                    return await send_via_telethon(chat, status.message_id, path, size)
                 return False
 
             transfer = (TELETHON_LIMIT if telethon_client else TELEGRAM_UPLOAD_THRESHOLD,
