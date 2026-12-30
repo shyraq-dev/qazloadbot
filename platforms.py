@@ -1,5 +1,7 @@
 """Public post media and music metadata only."""
 import codecs
+from threads_post import PostParser, content, code
+from aiogram.types import BufferedInputFile
 from spotify_info import track_info
 import html
 import logging
@@ -67,11 +69,19 @@ async def metadata(name, url):
                 if res.content_type != "text/html":
                     break
                 parser = Tags()
+                post = PostParser(urlsplit(url).path) if name == "Threads" else None
+                received = 0
                 decode = codecs.getincrementaldecoder("utf-8")("replace")
                 async for chunk in res.content.iter_chunked(32768):
-                    parser.feed(decode.decode(chunk))
-                    if res.content.total_bytes > 2_000_000:
+                    fragment = decode.decode(chunk)
+                    parser.feed(fragment)
+                    if post:
+                        post.feed(fragment)
+                    received += len(chunk)
+                    if received > (8_000_000 if post else 2_000_000):
                         break
+                if post:
+                    parser.values.update(_media=post.media, _text=post.text)
                 return {"_images": parser.images, **parser.values, "_path": urlsplit(url).path}
     return {}
 
@@ -99,7 +109,20 @@ async def handle_platform(bot, send, chat, url, actions=None):
     markup = buttons.adjust(1).as_markup()
     text = f"<b>{name}</b>"
     try:
-        tags = await metadata(name, url)
+        if name == "Threads":
+            parts = urlsplit(url)
+            other = "www.threads.com" if parts.hostname.endswith(".net") else "www.threads.net"
+            tags = {}
+            for candidate in (url, "https://" + other + parts.path):
+                try:
+                    page = await metadata(name, candidate)
+                except (aiohttp.ClientError, TimeoutError, ValueError):
+                    continue
+                if code(page.get("_path", parts.path)) and any(content(page)):
+                    tags = page
+                    break
+        else:
+            tags = await metadata(name, url)
         title = tags.get("og:title") or tags.get("twitter:title")
         if title:
             text += "\n" + html.escape(title[:300])
@@ -109,46 +132,38 @@ async def handle_platform(bot, send, chat, url, actions=None):
             if cover.startswith("https://") and host.endswith((".scdn.co", ".suno.ai", ".suno.com")):
                 await bot.send_photo(chat_id=chat, photo=cover, caption=text, reply_markup=markup)
                 return True
-        if name == "Threads" and "/post/" in tags.get("_path", urlsplit(url).path):
-            media = threads_media(tags)
-            if media:
-                kind, src = media
-                if kind == "video" and actions:
-                    cover = threads_media({"og:image": tags.get("og:image") or ""})
-                    key = actions(src, cover[1] if cover else None)
-                    buttons.button(text="Дыбыс", callback_data=f"{key}|audio")
-                    if cover:
-                        buttons.button(text="Мұқаба", callback_data=f"{key}|cover")
-                    markup = buttons.adjust(1, 2).as_markup()
-                method = bot.send_video if kind == "video" else bot.send_photo
+        if name == "Threads" and code(tags.get("_path", urlsplit(url).path)):
+            body, items = content(tags)
+            if body:
+                for start in range(0, len(body), 2000):
+                    await send(chat, html.escape(body[start:start+2000]), disable_web_page_preview=True)
                 try:
-                    await method(chat_id=chat, caption=text, reply_markup=markup, **{kind: src})
-                except TelegramBadRequest:
-                    from aiogram.types import BufferedInputFile
-                    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
-                        async with session.get(src, allow_redirects=False) as response:
-                            if response.status != 200 or not response.content_type.startswith(
-                                    "video/" if kind == "video" else "image/"):
-                                raise ValueError("Медиа қолжетімсіз")
-                            data = bytearray()
-                            async for block in response.content.iter_chunked(262144):
-                                data.extend(block)
-                                if len(data) > 45 * 1024**2:
-                                    raise ValueError("Файл тым үлкен")
-                    file = BufferedInputFile(bytes(data), "threads.mp4" if kind == "video" else "threads.jpg")
-                    await bot.send_document(chat_id=chat, document=file, caption=text, reply_markup=markup)
-                if kind == "photo":
-                    for image in dict.fromkeys(tags.get("_images", [])):
-                        if image != src and threads_media({"og:image": image}):
-                            try:
-                                await bot.send_photo(chat_id=chat, photo=image)
-                            except TelegramAPIError:
-                                break
+                    await bot.send_document(chat_id=chat, document=BufferedInputFile(
+                        body.encode("utf-8"), "threads.txt"), reply_markup=markup)
+                except TelegramAPIError:
+                    logging.warning("Threads мәтін файлы жіберілмеді")
+            failed = 0
+            for kind, src, cover in items:
+                controls = InlineKeyboardBuilder()
+                controls.button(text="Threads арқылы ашу", url=url)
+                if kind == "video" and actions:
+                    key = actions(src, cover)
+                    controls.button(text="Дыбыс", callback_data=f"{key}|audio")
+                    if cover:
+                        controls.button(text="Мұқаба", callback_data=f"{key}|cover")
+                try:
+                    await deliver_thread(bot, chat, kind, src, controls.adjust(1, 2).as_markup())
+                except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError) as exc:
+                    logging.warning("Threads %s: %s", kind, type(exc).__name__)
+                    failed += 1
+            if failed:
+                await send(chat, f"{failed} файлдың жіберілгені расталмады.", reply_markup=markup)
+            if body or items:
                 return True
     except (aiohttp.ClientError, TimeoutError, ValueError, TelegramAPIError):
         logging.info("%s сілтемесін толық өңдеу мүмкін болмады", name)
     text += "\n" + {
-        "Threads": "Бейне немесе сурет алынбады. Жазбаны батырма арқылы аш.",
+        "Threads": "Ашық жазбаның мәтіні мен медиасы алынбады. Жазбаны батырма арқылы аш.",
         "Spotify": "Тыңдау үшін Spotify қолданбасында аш.",
         "Suno": "Өзің жасаған әнді кітапханаңнан жүктей аласың.",
     }[name]
@@ -250,3 +265,27 @@ async def send_post_image(client, chat, url):
                 continue
         sent = True
     return sent
+
+async def deliver_thread(bot, chat, kind, src, markup):
+    method = bot.send_video if kind == "video" else bot.send_photo
+    kwargs = dict(chat_id=chat, reply_markup=markup, request_timeout=180)
+    try:
+        await method(**kwargs, **{kind: src})
+        return
+    except TelegramBadRequest:
+        pass
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as session:
+        async with session.get(src, allow_redirects=False) as response:
+            if response.status != 200 or not response.content_type.startswith(
+                    "video/" if kind == "video" else "image/"):
+                raise ValueError("Медиа қолжетімсіз")
+            data = bytearray()
+            async for block in response.content.iter_chunked(262144):
+                data.extend(block)
+                if len(data) > 45 * 1024**2:
+                    raise ValueError("Файл тым үлкен")
+    file = BufferedInputFile(bytes(data), "threads.mp4" if kind == "video" else "threads.jpg")
+    try:
+        await method(**kwargs, **{kind: file})
+    except TelegramBadRequest:
+        await bot.send_document(**kwargs, document=file)
