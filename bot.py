@@ -30,6 +30,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import (
+    TelegramNetworkError,
     TelegramForbiddenError,
     TelegramBadRequest,
     TelegramRetryAfter,
@@ -602,6 +603,9 @@ def select_best_file(files: List[Path], choice: str) -> Path:
 
     return max(files, key=lambda f: f.stat().st_size)
 
+UPLOAD_TIMEOUT = max(1, int(os.getenv("BOT_UPLOAD_TIMEOUT") or 600))
+
+
 async def send_via_bot_api(chat_id_str: str, status_msg_id: int, file_path: Path, size: int):
     await safe_edit_message(
         chat_id_str,
@@ -616,13 +620,23 @@ async def send_via_bot_api(chat_id_str: str, status_msg_id: int, file_path: Path
 
         sent = None
         if ext in ('.mp4', '.mkv', '.webm', '.mov', '.avi', '.flv'):
-            sent = await bot.send_video(chat_id=chat_id_str, video=fobj, caption=caption_text, supports_streaming=True)
+            sent = await bot.send_video(chat_id=chat_id_str, video=fobj, caption=caption_text, request_timeout=UPLOAD_TIMEOUT, supports_streaming=True)
         elif ext in ('.mp3', '.m4a', '.wav', '.flac', '.ogg', '.aac'):
-            sent = await bot.send_audio(chat_id=chat_id_str, audio=fobj, caption=caption_text)
+            sent = await bot.send_audio(chat_id=chat_id_str, audio=fobj, caption=caption_text, request_timeout=UPLOAD_TIMEOUT)
         elif ext in ('.jpg', '.jpeg', '.png', '.webp'):
-            sent = await bot.send_photo(chat_id=chat_id_str, photo=fobj, caption=caption_text)
+            sent = await bot.send_photo(chat_id=chat_id_str, photo=fobj, caption=caption_text, request_timeout=UPLOAD_TIMEOUT)
         else:
-            sent = await bot.send_document(chat_id=chat_id_str, document=fobj, caption=caption_text)
+            sent = await bot.send_document(chat_id=chat_id_str, document=fobj, caption=caption_text, request_timeout=UPLOAD_TIMEOUT)
+    except (TelegramNetworkError, TimeoutError, ConnectionError) as exc:
+        # Delivery may already have succeeded. Don't send a duplicate.
+        logger.warning("Telegram upload unconfirmed (%d bytes, timeout=%ds): %s",
+                       size, UPLOAD_TIMEOUT, exc)
+        await safe_edit_message(
+            chat_id_str, status_msg_id,
+            "Telegram файлдың жеткенін растамады. Чатты тексер. "
+            "Файл келмесе, байланыс тұрақтанғанда сілтемені қайта жібер."
+        )
+        return False
     except Exception:
         logger.exception("Файл жіберілмеді")
         await safe_edit_message(chat_id_str, status_msg_id, "Файл жіберілмеді. Сапасын төмендетіп көр.")
