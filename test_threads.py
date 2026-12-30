@@ -85,7 +85,7 @@ class Threads(unittest.IsolatedAsyncioTestCase):
     async def test_redirect_preserves_post(self):
         client, send = AsyncMock(), AsyncMock()
         page = {"_path":"/@a/post/ABC", "og:description":"Жазба", "og:image":IMAGE}
-        with patch("platforms.metadata", side_effect=[page, RuntimeError()]), \
+        with patch("platforms.resolve_share", return_value=None), patch("platforms.metadata", side_effect=[page, RuntimeError()]), \
                 patch("platforms.btch_media", side_effect=RuntimeError()):
             await handle_platform(client, send, "1", "https://threads.com/share/abc")
         client.send_photo.assert_awaited_once()
@@ -107,3 +107,21 @@ class Threads(unittest.IsolatedAsyncioTestCase):
             "video":{"contentUrl":VIDEO,"thumbnailUrl":IMAGE}}) + '</script>')
         self.assertEqual(parser.media, [("video", VIDEO, IMAGE)])
         self.assertEqual(parser.text, "Мәтін")
+
+    async def test_share_resolves_before_provider(self):
+        from unittest.mock import MagicMock
+        from types import SimpleNamespace
+        client, send = AsyncMock(), AsyncMock()
+        with patch("platforms.aiohttp.ClientSession") as session, \
+                patch("platforms.metadata", return_value={"og:image":IMAGE,"og:description":"Жазба"}), \
+                patch("platforms.btch_media", return_value=("video", VIDEO, None)) as provider:
+            http = MagicMock()
+            session.return_value.__aenter__.return_value = http
+            http.get.return_value.__aenter__.return_value = SimpleNamespace(
+                status=302, headers={"Location":URL+"?xmt=secret&slof=1"})
+            await handle_platform(client, send, "1", "https://www.threads.com/share/example")
+            provider.assert_awaited_once_with(URL)
+            client.send_video.assert_awaited_once()
+            client.send_photo.assert_not_awaited()
+            client.send_document.assert_not_awaited()
+            self.assertEqual(send.call_args.args[1], "Жазба")
