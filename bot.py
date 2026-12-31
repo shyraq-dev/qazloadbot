@@ -727,18 +727,80 @@ async def send_via_telethon(chat_id_str, status_msg_id, file_path, size):
     return False
 
 
-@router.message(Command(commands=["start", "help"]))
+PLUS_TEXT = (
+    "🚀 <b>QazLoad Plus</b> · <i>Жоспардағы ақылы жазылым</i>\n\n"
+    "<b>Бейне сапасы</b>\n"
+    "1080p · Full HD\n1440p · 2K / QHD\n2160p · 4K UHD\n4320p · 8K UHD\n"
+    "<i>Бұл сапалар қазір барлығына ашық. Нақты сапа түпнұсқаға байланысты.</i>\n\n"
+    "<b>Жоспардағы мүмкіндіктер</b>\n"
+    "• Бір уақытта көбірек файл жүктеу (қазір {count} файлға дейін)\n"
+    "• 2 ГБ-тан үлкен файлдарды жіберу\n\n"
+    "<b>Жазылым бағасы</b>\n"
+    "<blockquote>1 ай — 200 ⭐️\n3 ай — 400 ⭐️\n6 ай — 750 ⭐️\n"
+    "9 ай — 900 ⭐️\n12 ай — 1200 ⭐️</blockquote>\n"
+    "<i>Жазылым әлі іске қосылған жоқ. Төлем қабылданбайды.</i>"
+)
+
+
+def info_page(page):
+    buttons = InlineKeyboardBuilder()
+    if page == "start":
+        text = (
+            "👋 <b>Сәлем! Мен QazLoad ботымын.</b>\n\n"
+            "Жүктегің келген бейненің, жазбаның немесе файлдың сілтемесін осы чатқа жібер.\n\n"
+            "<blockquote>Бейне үшін сапаны таңда. Суретті жазбаларды өзім анықтап, "
+            "суреттерін бірден жіберемін.</blockquote>\n"
+            f"Бір хабарламаға <b>{MAX_LINKS_PER_MESSAGE} сілтемеге дейін</b> қоса аласың.\n\n"
+            "Қолдайтын платформалар мен жүктеу тәсілдерін /help арқылы көр."
+        )
+    elif page == "help":
+        large = (f"Telethon арқылы <b>{human_size(TELETHON_LIMIT)}</b> дейін жіберуге болады. "
+                 "Тіркелгінің осы чатқа файл жіберуге рұқсаты болуы керек."
+                 if telethon_client else "Үлкен файлдарды жіберу қазір өшірулі.")
+        text = (
+            "📖 <b>QazLoad нұсқаулығы</b>\n\n"
+            "<b>Бейне мен сурет</b>\n"
+            "YouTube, Instagram, TikTok, VK немесе Pinterest сілтемесін жібер. "
+            "Threads жазбасынан мәтін, суреттер мен бейнелерді аламын. "
+            "Google Drive файлы сілтеме арқылы ашылуы керек.\n\n"
+            "<blockquote><b>Үздік</b> — қолжетімді ең жоғары сапа\n"
+            "<b>Дыбыс</b> — MP3\n<b>Мұқаба</b> — бейненің мұқабасы</blockquote>\n"
+            "Бейне сапасы <b>144p–4320p</b> аралығында. Таңдау түпнұсқаға байланысты.\n\n"
+            "<b>Spotify және Suno</b>\n"
+            "Атауы мен мұқабасын, Spotify жинағындағы тректер тізімін көрсетемін. "
+            "Өз аудиоңа сілтеме бекіту үшін файлды жеке чатқа жіберіп, сипаттамасына "
+            "сілтемені жаз. Кейін сол сілтемемен файлды қайта аласың.\n\n"
+            "<b>Жүктеу шектері</b>\n"
+            f"Бір хабарламада ең көбі <b>{MAX_LINKS_PER_MESSAGE} сілтеме</b>. "
+            f"Боттың ортақ кезегінде бір уақытта <b>{CONCURRENT_DOWNLOADS} файлға дейін</b> "
+            "жүктеледі. Қалғандары кезегін күтеді.\n"
+            f"Bot API арқылы жіберу шегі — <b>{human_size(TELEGRAM_UPLOAD_THRESHOLD)}</b>. "
+            + large
+        )
+    else:
+        text = PLUS_TEXT.format(count=CONCURRENT_DOWNLOADS)
+    for key, label in (("start", "🏠 Басты бет"), ("help", "📖 Нұсқаулық"), ("plus", "🚀 Plus")):
+        if key != page:
+            buttons.button(text=label, callback_data="info:" + key)
+    return {"text": text, "reply_markup": buttons.as_markup()}
+
+
+@router.message(Command("start"))
 async def cmd_start(message: Message):
-    await safe_send_message(str(message.chat.id), (
-        "Сәлем! YouTube, Instagram, TikTok, VK, Spotify, Suno, Pinterest, Google Drive және Threads сілтемелерін қабылдаймын. Суретті жазбаларды автоматты түрде жіберемін. Threads жазбасынан ашық бейне немесе сурет аламын. Spotify мен Suno үшін атауы мен ашу батырмасын көрсетемін.\n"
-        "Бейне сапасы 144p мен 4320p аралығында. Қолжетімді сапа бастапқы бейнеге байланысты.\n"
-        "«Үздік» ең жоғары сапаны таңдайды. «Дыбыс» MP3 файлын, «Мұқаба» суретті жүктейді.\n"
-        "Жеке чатта өз аудио, бейне немесе сурет файлыңның сипаттамасына бір Spotify немесе Suno сілтемесін жаз. Кейін сол сілтемені жіберсең, файлды қайта аласың.\n"
-        f"Бір хабарламаға {MAX_LINKS_PER_MESSAGE} сілтемеге дейін қабылдаймын.\n"
-        f"Осы чаттағы файл шегі — {human_size(TELEGRAM_UPLOAD_THRESHOLD)}.\n"
-        + (f"Үлкен файлдар осы чатқа жіберіледі ({human_size(TELETHON_LIMIT)} дейін)." if telethon_client
-           else "Үлкен файлдарды жіберу өшірулі. " + telethon_reason)
-    ))
+    await safe_send_message(str(message.chat.id), **info_page("start"))
+
+
+@router.message(Command("help"))
+async def cmd_help(message: Message):
+    await safe_send_message(str(message.chat.id), **info_page("help"))
+
+
+@router.callback_query(lambda q: q.data in ("info:start", "info:help", "info:plus"))
+async def navigate_info(callback: CallbackQuery):
+    await callback.answer()
+    if isinstance(callback.message, Message):
+        await safe_edit_message(str(callback.message.chat.id), callback.message.message_id,
+                                **info_page(callback.data.split(":")[1]))
 
 
 platform_slots = asyncio.Semaphore(4)
