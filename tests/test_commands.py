@@ -28,7 +28,7 @@ class InfoPages(unittest.IsolatedAsyncioTestCase):
             page = bot.info_page(key)
             ElementTree.fromstring("<root>" + page["text"] + "</root>")
             self.assertLess(len(page["text"]), 4096)
-            self.assertEqual({b.callback_data for row in page["reply_markup"].inline_keyboard for b in row},
+            self.assertEqual({b.callback_data for row in page["reply_markup"].inline_keyboard for b in row if b.callback_data.startswith("info:")},
                              {"info:start", "info:help", "info:plus"} - {"info:"+key})
         message = Mock(spec=bot.Message, chat=Mock())
         message.chat.id = -123

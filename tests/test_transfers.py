@@ -37,7 +37,7 @@ class Transfers(unittest.IsolatedAsyncioTestCase):
                 ready.set()
             await asyncio.wait_for(ready.wait(), 2)
             return True
-        with patch.object(bot, "handle_platform", fake):
+        with patch.object(bot, "handle_platform", fake), patch.object(bot.plus, "active", return_value=True):
             await bot.handle_message(NS(from_user=NS(id=8), sender_chat=None, chat=NS(id=-8, type="group"),
                                         text="https://suno.com/a https://threads.net/b https://spotify.com/c"))
 
