@@ -19,7 +19,7 @@ class Latency(unittest.IsolatedAsyncioTestCase):
         bot.PENDING_JOBS["test"] = ("5", 5, "url")
         cb = NS(data="test|720", message=NS(chat=NS(id=5), message_id=7),
                 from_user=NS(id=5), answer=ack)
-        with patch.object(bot, "download_and_send", download):
+        with patch.object(bot, "download_and_send", download), patch.object(bot, "_edit_message", AsyncMock()):
             await bot.process_quality(cb)
         self.assertTrue(started.is_set())
 

@@ -179,12 +179,99 @@ def make_progress_bar(percent: float, length: int = 12) -> str:
     filled = max(0, min(length, int(length * percent / 100)))
     return "▰" * filled + "▱" * (length - filled)
 
+class Transfer:
+    def __init__(self, chat, owner):
+        self.chat = str(chat)
+        self.owner = owner
+        self.token = uuid.uuid4().hex
+        self.task = None
+        self.message_id = None
+        self.stopping = False
+        self.finished = False
+        self.lock = asyncio.Lock()
+        builder = InlineKeyboardBuilder()
+        builder.button(text="⏹ Тоқтату", callback_data="stop:" + self.token)
+        self.markup = builder.as_markup()
+
+    async def attach(self, message_id, text):
+        self.message_id = message_id
+        await self.update(text)
+
+    async def update(self, text):
+        async with self.lock:
+            if not self.stopping and not self.finished:
+                await _edit_message(self.chat, self.message_id, text, reply_markup=self.markup)
+
+    def stop(self):
+        if self.stopping or self.finished or self.task.done():
+            return False
+        self.stopping = True
+        self.task.cancel()
+        return True
+
+
+transfers = {}
+
+
+def current_transfer():
+    task = asyncio.current_task()
+    return next((job for job in transfers.values() if job.task is task), None)
+
+
+async def tracked(chat, owner, work, message_id=None):
+    job = Transfer(chat, owner)
+
+    async def run():
+        if message_id is not None:
+            await job.attach(message_id, "⏳ Сұрау қабылданды. Жүктеу кезегін күтіп тұр…")
+        return await work()
+
+    transfers[job.token] = job
+    job.task = asyncio.create_task(run())
+    try:
+        return await job.task
+    except asyncio.CancelledError:
+        if not job.stopping or asyncio.current_task().cancelling():
+            raise
+        if job.message_id is not None:
+            async with job.lock:
+                await _edit_message(job.chat, job.message_id, "⏹ Жүктеу тоқтатылды.", reply_markup=None)
+    finally:
+        job.finished = True
+        transfers.pop(job.token, None)
+
+
+@router.callback_query(lambda q: (q.data or "").startswith("stop:"))
+async def stop_transfer(callback: CallbackQuery):
+    job = transfers.get(callback.data[5:])
+    msg = callback.message
+    if not job or not msg or (job.chat, job.message_id) != (str(msg.chat.id), msg.message_id):
+        return await callback.answer("Бұл тапсырма аяқталған.")
+    if callback.from_user.id != job.owner:
+        return await callback.answer("Жүктеуді тек сұрау жіберген адам тоқтата алады.", show_alert=True)
+    await callback.answer("Тоқтатылып жатыр…" if job.stop() else "Тапсырма тоқтатылған немесе аяқталған.")
+
+
+@router.message(Command("cancel"))
+async def cancel_transfers(message: Message):
+    if not message.from_user or message.sender_chat:
+        return
+    chat = str(message.chat.id)
+    count = sum(job.stop() for job in list(transfers.values())
+                if job.chat == chat and job.owner == message.from_user.id)
+    await safe_send_message(chat, f"⏹ Тоқтатылып жатқан жүктеу саны — {count}."
+                            if count else "Осы чатта белсенді жүктеуің жоқ.")
+
+
 def make_progress_hook(chat_id: str, msg_id: int, loop: asyncio.AbstractEventLoop):
+    job = current_transfer()
     last_text = {"value": ""}
     last_update = {"time": time.time()}
 
     async def _edit(text: str):
         try:
+            if job:
+                return await job.update(text)
             await bot.edit_message_text(chat_id=chat_id, message_id=msg_id, text=text)
         except TelegramBadRequest as e:
             if "message is not modified" not in str(e).lower():
@@ -245,7 +332,24 @@ async def safe_send_message(chat_id: str, text: str, **kwargs):
         logger.exception("❌ Send message error: %s", e)
         return None
 
+async def transfer_progress(chat, message_id, text):
+    job = current_transfer()
+    if job:
+        return await job.update(text)
+    return await safe_edit_message(chat, message_id, text)
+
+
 async def safe_edit_message(chat_id: str, message_id: int, text: str, **kwargs):
+    job = current_transfer()
+    if job and job.message_id == message_id and job.chat == str(chat_id):
+        async with job.lock:
+            job.finished = True
+            kwargs.setdefault("reply_markup", None)
+            return await _edit_message(chat_id, message_id, text, **kwargs)
+    return await _edit_message(chat_id, message_id, text, **kwargs)
+
+
+async def _edit_message(chat_id, message_id, text, **kwargs):
     try:
         return await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text, **kwargs)
     except TelegramForbiddenError:
@@ -258,7 +362,7 @@ async def safe_edit_message(chat_id: str, message_id: int, text: str, **kwargs):
     except TelegramRetryAfter as e:
         logger.warning("⏳ Rate limit: waiting %s seconds", e.retry_after)
         await asyncio.sleep(e.retry_after)
-        return await safe_edit_message(chat_id, message_id, text, **kwargs)
+        return await _edit_message(chat_id, message_id, text, **kwargs)
     except Exception as e:
         logger.debug("Edit message error: %s", e)
         return None
@@ -564,6 +668,8 @@ async def download_and_send(chat_id: str, status_msg_id: int, url: str, choice: 
             size = file_path.stat().st_size
             logger.info("Сұрау %s, жүктеу және өңдеу %.2f с (%s)", status_msg_id, time.monotonic() - acquired, human_size(size))
 
+            if current_transfer():
+                await transfer_progress(chat_id_str, status_msg_id, "📤 Файл жіберіліп жатыр…")
             if size > TELEGRAM_UPLOAD_THRESHOLD:
                 sent = await large_file(chat_id_str, status_msg_id, file_path, size, paid)
             else:
@@ -607,7 +713,7 @@ async def handle_preview(tmpdir: Path, chat_id_str: str, status_msg_id: int, url
     if thumbs:
         thumb = max(thumbs, key=lambda f: f.stat().st_size)
         logger.info("✅ Thumbnail табылды: %s", thumb.name)
-        await safe_edit_message(chat_id_str, status_msg_id, "🖼 Thumbnail дайын, жіберілуде...")
+        await transfer_progress(chat_id_str, status_msg_id, "🖼 Thumbnail дайын, жіберілуде...")
 
         try:
             fobj = FSInputFile(str(thumb), filename=thumb.name)
@@ -727,7 +833,7 @@ async def send_via_telethon(chat_id_str, status_msg_id, file_path, size):
                     await safe_edit_message(chat_id_str, status_msg_id,
                         "Бұл файлды осы диалогқа жіберу үшін төменірек сапаны таңда.")
                     return False
-            await safe_edit_message(chat_id_str, status_msg_id, "Файл осы чатқа жіберіліп жатыр…")
+            await transfer_progress(chat_id_str, status_msg_id, "Файл осы чатқа жіберіліп жатыр…")
             await send_file_telethon(chat_id, file_path)
         except Exception:
             logger.exception("Telethon арқылы файл жіберілмеді")
@@ -798,10 +904,7 @@ def info_page(page):
             "<blockquote><b>Үздік</b> — жоспарыңдағы қолжетімді ең жоғары сапа\n"
             "<b>Дыбыс</b> — MP3\n<b>Мұқаба</b> — бейненің мұқабасы</blockquote>\n"
             "Сапа таңдау мәзірінде тегін — <b>144p–720p</b>, Plus — <b>4320p дейін</b>. Таңдау түпнұсқаға байланысты.\n\n"
-            "<b>Spotify және Suno</b>\n"
-            "Атауы мен мұқабасын, Spotify жинағындағы тректер тізімін көрсетемін. "
-            "Өз аудиоңа сілтеме бекіту үшін файлды жеке чатқа жіберіп, сипаттамасына "
-            "сілтемені жаз. Кейін сол сілтемемен файлды қайта аласың.\n\n"
+            "⏹ <b>Тоқтату</b> — бір жүктеуді тоқтатады. /cancel осы чаттағы өзің бастаған барлық жүктеуді тоқтатады.\n\n"
             "<b>Жүктеу шектері</b>\n"
             f"Тегін жоспарда бір хабарламадағы шек — <b>{MAX_LINKS_PER_MESSAGE} сілтеме</b>. "
             f"Бір адам бір уақытта <b>{CONCURRENT_DOWNLOADS} файлға дейін</b> "
@@ -861,7 +964,10 @@ async def handle_message(message: Message):
         item = audio or getattr(message, "document", None)
         name = getattr(item, "file_name", "") or ""
         if name.lower().endswith(".zip") and int(chat) == message.from_user.id:
-            result = await import_zip(bot, DB_PATH, message.from_user.id, item, TELEGRAM_UPLOAD_THRESHOLD)
+            result = await tracked(chat, message.from_user.id, lambda: import_zip(
+                bot, DB_PATH, message.from_user.id, item, TELEGRAM_UPLOAD_THRESHOLD))
+            if result is None:
+                return
             await safe_send_message(chat, result)
             return
         url = file_link(name)
@@ -912,6 +1018,7 @@ async def handle_message(message: Message):
             status = await safe_send_message(chat, "Google Drive файлы жүктеліп жатыр…")
             if not status:
                 return
+            await current_transfer().attach(status.message_id, "🔽 Google Drive файлы жүктеліп жатыр…")
             async with queue.slot(owner, plus.SLOTS if paid else CONCURRENT_DOWNLOADS):
                 with tempfile.TemporaryDirectory(prefix="qazdrive_") as folder:
                     try:
@@ -972,6 +1079,7 @@ async def handle_message(message: Message):
             async def send_large(path, size):
                 status = await safe_send_message(chat, "Threads бейнесі жіберіліп жатыр…")
                 if status:
+                    await current_transfer().attach(status.message_id, "📤 Threads бейнесі жіберіліп жатыр…")
                     return await large_file(chat, status.message_id, path, size, paid)
                 return False
 
@@ -997,7 +1105,7 @@ async def handle_message(message: Message):
         first = next((url for url in links if music_key(url)), None)
         if first:
             await personal_audio(DB_PATH, owner, first)
-    await asyncio.gather(*(process_link(url) for url in links[:link_limit]))
+    await asyncio.gather(*(tracked(chat, owner, lambda u=url: process_link(u)) for url in links[:link_limit]))
 
 
 @router.callback_query()
@@ -1039,14 +1147,15 @@ async def process_quality(callback: CallbackQuery):
             return
         progress = await safe_send_message(chat, "Дыбыс дайындалып жатыр…")
         if progress:
-            await download_and_send(chat, progress.message_id, url, "audio", user_id=owner)
+            await tracked(chat, owner, lambda: download_and_send(
+                chat, progress.message_id, url, "audio", user_id=owner), progress.message_id)
         return
     if choice == "cancel":
         await asyncio.gather(acknowledge(), safe_edit_message(
             chat, message.message_id, "Сұрау тоқтатылды.", reply_markup=None))
         return
-    await asyncio.gather(acknowledge(), download_and_send(
-        chat, message.message_id, url, choice, user_id=owner))
+    await asyncio.gather(acknowledge(), tracked(chat, owner, lambda: download_and_send(
+        chat, message.message_id, url, choice, user_id=owner), message.message_id))
 
 
 async def main():

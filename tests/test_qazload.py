@@ -19,6 +19,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         bot.PENDING_JOBS["id"] = ("-1", 9, "https://example.org/video")
         self.download = self.enterContext(patch.object(bot, "download_and_send", AsyncMock()))
         self.enterContext(patch.object(bot, "safe_edit_message", AsyncMock()))
+        self.enterContext(patch.object(bot, "_edit_message", AsyncMock()))
 
     async def test_owner(self):
         self.cb.from_user.id = 1
