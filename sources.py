@@ -1,5 +1,7 @@
 import asyncio
 import json
+import logging
+import tempfile
 from html.parser import HTMLParser
 import os
 import re
@@ -60,7 +62,7 @@ async def provider(kind, link):
                 "PATH", "HOME", "NODE_EXTRA_CA_CERTS", "NODE_USE_ENV_PROXY",
                 "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE"}})
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), 35)
+            out, _ = await asyncio.wait_for(proc.communicate(), 8 if kind == "gdrive" else 35)
             if proc.returncode == 0:
                 return unwrap(json.loads(out.splitlines()[-1]))
         finally:
@@ -154,6 +156,7 @@ async def fetch_file(url, folder, limit, name="drive.bin", pin=False):
                     url = urljoin(url, response.headers.get("Location", ""))
                     continue
                 if response.status != 200:
+                    logging.info("Media HTTP %d from %s", response.status, urlsplit(url).hostname)
                     break
                 if response.content_type in ("text/html", "application/xhtml+xml"):
                     if pin or not hasattr(response.content, "read"):
@@ -186,6 +189,9 @@ async def fetch_file(url, folder, limit, name="drive.bin", pin=False):
                         if f.tell() + len(block) > limit:
                             raise ValueError("Файл жіберу шегінен асады.")
                         f.write(block)
+                if (response.content_length and not getattr(response, "headers", {}).get("Content-Encoding")
+                        and path.stat().st_size != response.content_length):
+                    raise Unavailable("Файл толық жүктелмеді.")
                 if not path.stat().st_size:
                     raise Unavailable("Файл бос.")
                 return path
@@ -203,14 +209,17 @@ async def drive_file(url, folder, limit):
     direct = next((data.get(k) for k in ("downloadUrl", "download_url", "download", "url", "link")
                    if allowed(data.get(k))), None)
     name = data.get("filename") or data.get("fileName") or data.get("name") or "drive.bin"
-    if direct and direct != url:
+    # A provider URL can expire. Preserve the resource key on Google's own routes.
+    fallback = "https://drive.google.com/uc?" + urlencode(args, doseq=True)
+    routes = list(dict.fromkeys(u for u in (direct, url, fallback) if u))
+    for index, route in enumerate(routes):
+        dest = folder if not index else Path(tempfile.mkdtemp(dir=folder))
         try:
-            return await fetch_file(direct, folder, limit, name)
-        except (Unavailable, aiohttp.ClientError, TimeoutError):
-            # Retry with a clean directory if the provider stream was interrupted.
-            folder = folder / "retry"
-            folder.mkdir(exist_ok=True)
-    return await fetch_file(url, folder, limit, name)
+            return await fetch_file(route, dest, limit, name)
+        except (Unavailable, aiohttp.ClientError, TimeoutError) as exc:
+            logging.warning("Drive attempt %d/%d: %s", index+1, len(routes), type(exc).__name__)
+            if index == len(routes)-1:
+                raise
 
 
 async def pin_file(media, folder, limit):
