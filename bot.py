@@ -6,7 +6,7 @@ QazLoad Bot
 import asyncio
 import plus
 import parts
-from sources import drive_link, drive_file, pin_link, pin_image, btch
+from sources import drive_link, drive_file, pin_link, pin_image, pin_file, btch, Unavailable
 from fast_upload import upload
 from platforms import post_candidate, send_post_image
 from collections import OrderedDict
@@ -1014,37 +1014,53 @@ async def handle_message(message: Message):
         except ValueError as exc:
             await safe_send_message(chat, html.escape(str(exc)))
             return
-        if drive:
-            status = await safe_send_message(chat, "Google Drive файлы жүктеліп жатыр…")
+        if drive or pin:
+            service = "Google Drive" if drive else "Pinterest"
+            status = await safe_send_message(chat, f"{service} сілтемесі тексеріліп жатыр…")
             if not status:
                 return
-            await current_transfer().attach(status.message_id, "🔽 Google Drive файлы жүктеліп жатыр…")
+            mid = status.message_id
+            await current_transfer().attach(mid, f"🔽 {service} файлы жүктеліп жатыр…")
             async with queue.slot(owner, plus.SLOTS if paid else CONCURRENT_DOWNLOADS):
-                with tempfile.TemporaryDirectory(prefix="qazdrive_") as folder:
+                with tempfile.TemporaryDirectory(prefix="qazmedia_") as folder:
+                    limit = source_limit(paid)
+                    path = media = None
                     try:
-                        limit = source_limit(paid)
-                        path = await drive_file(drive, Path(folder), limit)
+                        if drive:
+                            path = await drive_file(drive, Path(folder), limit)
+                        else:
+                            media = await btch(pin)
+                            if media:
+                                path = await pin_file(media, Path(folder), limit)
+                    except Unavailable as exc:
+                        if drive:
+                            await safe_edit_message(chat, mid, html.escape(str(exc)))
+                            return
                     except ValueError as exc:
-                        await safe_edit_message(chat, status.message_id, html.escape(str(exc)))
+                        await safe_edit_message(chat, mid, html.escape(str(exc)))
                         return
                     except Exception:
-                        await safe_edit_message(chat, status.message_id, "Google Drive файлын жүктеу үзілді.")
+                        logger.warning("%s жүктеу үзілді", service, exc_info=True)
+                        if drive:
+                            await safe_edit_message(chat, mid, "Google Drive файлын жүктеу үзілді.")
+                            return
+                    if path:
+                        size = path.stat().st_size
+                        if size > TELEGRAM_UPLOAD_THRESHOLD:
+                            await large_file(chat, mid, path, size, paid)
+                        else:
+                            await send_via_bot_api(chat, mid, path, size)
                         return
-                    size = path.stat().st_size
-                    if size > TELEGRAM_UPLOAD_THRESHOLD:
-                        await large_file(chat, status.message_id, path, size, paid)
-                    else:
-                        await send_via_bot_api(chat, status.message_id, path, size)
-            return
-        if pin:
-            async with queue.slot(owner, plus.SLOTS if paid else CONCURRENT_DOWNLOADS):
-                media = await pin_image(pin)
-                if media:
-                    try:
-                        await bot.send_photo(chat_id=chat, photo=media[1])
-                        return
-                    except TelegramBadRequest:
-                        pass
+                    if not media:
+                        image = await pin_image(pin)
+                        if image:
+                            try:
+                                await bot.send_photo(chat_id=chat, photo=image[1])
+                                await safe_edit_message(chat, mid, "✅ Сурет жіберілді.")
+                                return
+                            except TelegramBadRequest:
+                                pass
+            await safe_edit_message(chat, mid, "Pinterest бейнесі үшін сапаны таңда.")
             url = pin
         if private and music_key(url):
             saved = await personal_audio(DB_PATH, owner, url, many=True)
