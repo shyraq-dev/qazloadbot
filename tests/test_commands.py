@@ -18,6 +18,8 @@ class InfoPages(unittest.IsolatedAsyncioTestCase):
             await bot.cmd_help(message)
             help_text = send.await_args.kwargs["text"]
             self.assertNotEqual(start, help_text)
+            for term in ("Spotify", "Suno", "Өз аудиоңа"):
+                self.assertNotIn(term, help_text)
             self.assertIn("7 сілтеме", start)
             self.assertIn("3 файл", help_text)
             self.assertIn("өшірулі", help_text)
