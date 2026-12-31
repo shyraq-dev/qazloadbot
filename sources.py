@@ -1,5 +1,6 @@
 import asyncio
 import json
+from html.parser import HTMLParser
 import os
 import re
 from pathlib import Path
@@ -18,34 +19,64 @@ def pin_link(url):
         return "https://www.pinterest.com" + p.path
 
 
+def unwrap(data):
+    for _ in range(4):
+        if not isinstance(data, dict) or data.get("success") is False or data.get("status") is False:
+            return {}
+        child = data.get("data") or data.get("result")
+        if not isinstance(child, dict):
+            return data
+        data = child
+    return {}
+
+
 def pin_media(data):
+    data = unwrap(data)
     for kind in ("video", "image"):
-        src = data.get(kind)
-        if kind == "image" and data.get("isVideo"):
+        variants = data.get(kind + "s") or {}
+        if not isinstance(variants, dict):
+            variants = {}
+        candidates = [data.get(kind + "_url"), data.get(kind), *variants.values()]
+        def width(item):
+            return item.get("width") if isinstance(item, dict) and isinstance(item.get("width"), int) else 0
+        for item in sorted(candidates, key=width, reverse=True):
+            src = item.get("url") if isinstance(item, dict) else item
+            if not isinstance(src, str) or not re.match(r"^https://[a-zA-Z0-9.-]+\.pinimg\.com/", src):
+                continue
+            if ".m3u8" not in src.lower():
+                return kind, src
+        if kind == "video" and (data.get("is_video") or data.get("isVideo") or any(candidates)):
             return None
-        if isinstance(src, str) and re.match(r"^https://[a-zA-Z0-9.-]+\.pinimg\.com/", src):
-            return kind, src
 
 
-async def btch(url):
-    link = pin_link(url)
-    if not link or os.getenv("BTCH_PINTEREST") != "1":
-        return None
+async def provider(kind, link):
+    if os.getenv("BTCH_" + kind.upper(), "1") == "0":
+        return {}
     try:
         proc = await asyncio.create_subprocess_exec(
-            "node", str(Path(__file__).with_name("pin.cjs")), link,
+            "node", str(Path(__file__).with_name("media.cjs")), kind, link,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            env={"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")})
+            env={k: v for k, v in os.environ.items() if k.upper() in {
+                "PATH", "HOME", "NODE_EXTRA_CA_CERTS", "NODE_USE_ENV_PROXY",
+                "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE"}})
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), 15)
+            out, _ = await asyncio.wait_for(proc.communicate(), 35)
             if proc.returncode == 0:
-                return pin_media(json.loads(out.splitlines()[-1]))
+                return unwrap(json.loads(out.splitlines()[-1]))
         finally:
             if proc.returncode is None:
                 proc.kill()
                 await proc.wait()
     except (OSError, TimeoutError, ValueError, IndexError):
-        return None
+        pass
+    return {}
+
+
+async def btch(url):
+    link = pin_link(url)
+    if link:
+        data = await provider("pinterest", link)
+        return pin_media(data)
 
 
 async def pin_image(link):
@@ -63,7 +94,7 @@ def drive_link(url):
     if p.netloc.lower() != "drive.google.com":
         return None
     q = parse_qs(p.query)
-    match = re.match(r"^/file/d/([\w-]+)(?:/|$)", p.path)
+    match = re.match(r"^/file/(?:u/\d+/)?d/([\w-]+)(?:/|$)", p.path)
     key = match[1] if match else q.get("id", [""])[0] if p.path in ("/open", "/uc") else ""
     if not re.fullmatch(r"[A-Za-z0-9_-]{8,200}", key):
         raise ValueError("Google Drive қалтасының орнына бір файлдың сілтемесін жібер.")
@@ -73,30 +104,120 @@ def drive_link(url):
     return "https://drive.usercontent.google.com/download?" + urlencode(args)
 
 
-async def drive_file(url, folder, limit):
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=600, sock_read=45)) as session:
-        for _ in range(5):
-            p = urlsplit(url)
-            if p.scheme != "https" or not (p.netloc in ("drive.google.com", "drive.usercontent.google.com")
-                                           or p.netloc.endswith(".googleusercontent.com")):
+class DriveForm(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.action = None
+        self.fields = {}
+        self.active = False
+
+    def handle_starttag(self, tag, attrs):
+        attr = dict(attrs)
+        if tag == "form":
+            self.active = attr.get("id") == "download-form"
+            if self.active:
+                self.action = attr.get("action")
+        if self.active and tag == "input" and attr.get("name") and attr.get("type") == "hidden":
+            self.fields[attr["name"]] = attr.get("value") or ""
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.active = False
+
+
+def allowed(url, pin=False):
+    if not isinstance(url, str):
+        return False
+    try:
+        p = urlsplit(url)
+    except ValueError:
+        return False
+    if p.scheme != "https" or not re.fullmatch(r"[a-zA-Z0-9.-]+", p.netloc):
+        return False
+    if pin:
+        return p.netloc.endswith(".pinimg.com")
+    return (p.netloc in ("drive.google.com", "drive.usercontent.google.com", "docs.google.com")
+            or p.netloc.endswith(".googleusercontent.com"))
+
+
+class Unavailable(ValueError):
+    pass
+
+
+async def fetch_file(url, folder, limit, name="drive.bin", pin=False):
+    async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=600, sock_read=45)) as session:
+        for _ in range(6):
+            if not allowed(url, pin):
                 break
             async with session.get(url, allow_redirects=False) as response:
                 if response.status in (301, 302, 303, 307, 308):
                     url = urljoin(url, response.headers.get("Location", ""))
                     continue
-                if response.status != 200 or response.content_type in ("text/html", "application/xhtml+xml"):
+                if response.status != 200:
+                    break
+                if response.content_type in ("text/html", "application/xhtml+xml"):
+                    if pin or not hasattr(response.content, "read"):
+                        break
+                    form = DriveForm()
+                    body = bytearray()
+                    async for block in response.content.iter_chunked(16384):
+                        body.extend(block)
+                        if len(body) > 524288:
+                            break
+                    form.feed(body.decode("utf-8", "replace"))
+                    if not form.action or "confirm" not in form.fields:
+                        break
+                    action = urljoin(url, form.action)
+                    url = action + ("&" if "?" in action else "?") + urlencode(form.fields)
+                    continue
+                if pin and not response.content_type.startswith(("image/", "video/", "application/octet-stream")):
                     break
                 if (response.content_length or 0) > limit:
                     raise ValueError("Файл жіберу шегінен асады.")
                 cd = response.content_disposition
-                name = Path(cd.filename).name if cd and cd.filename else "drive.bin"
-                path = folder / (name if name not in ("", ".", "..") else "drive.bin")
+                if not pin and cd and cd.filename:
+                    name = cd.filename
+                name = Path(str(name).replace(chr(92), "/")).name
+                if name in ("", ".", "..") or chr(0) in name or len(name.encode()) > 240:
+                    name = "drive.bin"
+                path = folder / name
                 with path.open("xb") as f:
                     async for block in response.content.iter_chunked(262144):
                         if f.tell() + len(block) > limit:
                             raise ValueError("Файл жіберу шегінен асады.")
                         f.write(block)
                 if not path.stat().st_size:
-                    raise ValueError("Файл бос.")
+                    raise Unavailable("Файл бос.")
                 return path
-    raise ValueError("Google Drive файлды бермеді. Сілтемеге кіру және жүктеу рұқсатын тексер.")
+    raise Unavailable("Pinterest медиасы ашылмады." if pin else
+                      "Google Drive файлды бермеді. Сілтемеге кіру және жүктеу рұқсатын тексер.")
+
+
+async def drive_file(url, folder, limit):
+    args = parse_qs(urlsplit(url).query)
+    key = args["id"][0]
+    link = f"https://drive.google.com/file/d/{key}/view"
+    if args.get("resourcekey"):
+        link += "?" + urlencode({"resourcekey": args["resourcekey"][0]})
+    data = await provider("gdrive", link)
+    direct = next((data.get(k) for k in ("downloadUrl", "download_url", "download", "url", "link")
+                   if allowed(data.get(k))), None)
+    name = data.get("filename") or data.get("fileName") or data.get("name") or "drive.bin"
+    if direct and direct != url:
+        try:
+            return await fetch_file(direct, folder, limit, name)
+        except (Unavailable, aiohttp.ClientError, TimeoutError):
+            # Retry with a clean directory if the provider stream was interrupted.
+            folder = folder / "retry"
+            folder.mkdir(exist_ok=True)
+    return await fetch_file(url, folder, limit, name)
+
+
+async def pin_file(media, folder, limit):
+    kind, src = media
+    ext = Path(urlsplit(src).path).suffix.lower()
+    if kind == "video":
+        ext = ".mp4"
+    elif ext not in (".png", ".webp", ".gif", ".jpeg", ".jpg"):
+        ext = ".jpg"
+    return await fetch_file(src, folder, limit, "Pinterest" + ext, pin=True)
