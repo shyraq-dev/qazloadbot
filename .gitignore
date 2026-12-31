@@ -209,3 +209,6 @@ __marimo__/
 # QazLoad private sessions
 *.session*
 .env
+
+# Local payment history
+data/*.db*
