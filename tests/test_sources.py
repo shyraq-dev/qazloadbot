@@ -108,3 +108,14 @@ class Sources(unittest.IsolatedAsyncioTestCase):
             path=await sources.fetch_file("https://drive.google.com/uc?id=abcdefgh",Path(folder),20,"ok.bin")
             self.assertEqual(path.read_bytes(),b"file")
             self.assertTrue(client.get.call_args.args[0].endswith("?confirm=t"))
+
+    async def test_drive_second_google_route(self):
+        import tempfile
+        from pathlib import Path
+        url = sources.drive_link("https://drive.google.com/file/d/abcdefgh/view?usp=drivesdk&resourcekey=test")
+        with tempfile.TemporaryDirectory() as folder, patch("sources.provider",return_value={}), \
+                patch("sources.fetch_file",side_effect=[TimeoutError(), "file"]) as fetch:
+            self.assertEqual(await sources.drive_file(url, Path(folder), 100), "file")
+            last = fetch.await_args.args[0]
+            self.assertTrue(last.startswith("https://drive.google.com/uc?"))
+            self.assertIn("resourcekey=test", last)

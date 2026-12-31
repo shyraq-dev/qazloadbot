@@ -768,7 +768,7 @@ def select_best_file(files: List[Path], choice: str) -> Path:
 UPLOAD_TIMEOUT = max(1, int(os.getenv("BOT_UPLOAD_TIMEOUT") or 600))
 
 
-async def send_via_bot_api(chat_id_str: str, status_msg_id: int, file_path: Path, size: int, *, cache_key=None, reuse=None):
+async def send_via_bot_api(chat_id_str: str, status_msg_id: int, file_path: Path, size: int, *, cache_key=None, reuse=None, drive_document_fallback=False):
     started = time.monotonic()
     try:
         fobj = reuse or FSInputFile(str(file_path), filename=file_path.name, chunk_size=262144)
@@ -777,7 +777,15 @@ async def send_via_bot_api(chat_id_str: str, status_msg_id: int, file_path: Path
 
         sent = None
         if ext in ('.mp4', '.mkv', '.webm', '.mov', '.avi', '.flv'):
-            sent = await bot.send_video(chat_id=chat_id_str, video=fobj, caption=caption_text, request_timeout=UPLOAD_TIMEOUT, supports_streaming=True)
+            try:
+                sent = await bot.send_video(chat_id=chat_id_str, video=fobj, caption=caption_text, request_timeout=UPLOAD_TIMEOUT, supports_streaming=True)
+            except TelegramBadRequest:
+                if not drive_document_fallback or reuse:
+                    raise
+                await transfer_progress(chat_id_str, status_msg_id,
+                                        "Telegram бейнені қабылдамады. Файл ретінде жіберіп жатырмын…")
+                sent = await bot.send_document(chat_id=chat_id_str, document=FSInputFile(file_path),
+                                               caption=caption_text, request_timeout=UPLOAD_TIMEOUT)
         elif ext in ('.mp3', '.m4a', '.wav', '.flac', '.ogg', '.aac'):
             sent = await bot.send_audio(chat_id=chat_id_str, audio=fobj, caption=caption_text, request_timeout=UPLOAD_TIMEOUT)
         elif ext in ('.jpg', '.jpeg', '.png', '.webp'):
@@ -1027,7 +1035,12 @@ async def handle_message(message: Message):
                     path = media = None
                     try:
                         if drive:
+                            started = time.monotonic()
                             path = await drive_file(drive, Path(folder), limit)
+                            logger.info("Drive жүктелді, %d байт, %.2f с", path.stat().st_size,
+                                        time.monotonic() - started)
+                            await transfer_progress(chat, mid,
+                                f"📤 Google Drive файлы жүктелді ({human_size(path.stat().st_size)}). Telegram-ға жіберіліп жатыр…")
                         else:
                             media = await btch(pin)
                             if media:
@@ -1049,7 +1062,7 @@ async def handle_message(message: Message):
                         if size > TELEGRAM_UPLOAD_THRESHOLD:
                             await large_file(chat, mid, path, size, paid)
                         else:
-                            await send_via_bot_api(chat, mid, path, size)
+                            await send_via_bot_api(chat, mid, path, size, drive_document_fallback=bool(drive))
                         return
                     if not media:
                         image = await pin_image(pin)
